@@ -17,7 +17,9 @@ import { z } from "zod";
 import { decryptText, encryptText } from "./crypto.js";
 import { createPingService } from "./ping.js";
 import { workspaceRouter } from "./workspace.js";
-import { aiRouter } from "./ai.js";
+import { aiRouter, streamModel } from "./ai.js";
+import { OfficialModels } from "./ai-official.js";
+import { TelegramAi } from "./telegram-ai.js";
 import { assertVia, detachViaChildren, WorkspaceError, shellQuote, sshHostname } from "./ssh.js";
 import { certificateRouter, startCertificateScheduler } from "./certificates.js";
 import { agentBinaryHandler } from "./agent-release.js";
@@ -226,6 +228,11 @@ function rotateStoredSecrets(previousSecret: string, currentSecret: string) {
           Date.now()
         );
       }
+    }
+    const telegramSessions = db.prepare("SELECT key,value FROM settings WHERE key LIKE 'telegram_ai_session_%'").all() as Array<{ key: string; value: string }>;
+    for (const session of telegramSessions) {
+      const rotated = rotateValue(session.value);
+      if (rotated.rotated) db.prepare("UPDATE settings SET value=?,updated_at=? WHERE key=?").run(rotated.payload, Date.now(), session.key);
     }
     const ai = db.prepare("SELECT value FROM settings WHERE key = 'ai_config_enc'").get() as { value: string } | undefined;
     if (ai?.value) {
@@ -640,7 +647,29 @@ app.use("/api/machines", requireAuth, requireAdmin);
 // (the latter embeds the agent key, hence the same admin gate as the rest).
 app.use("/api/machines", requireAuth, requireAdmin, agentInstallRouter(db, agentKeySecret, env));
 app.use("/api/machines/:id/workspace", requireAuth, requireAdmin, workspaceRouter(db, agentKeySecret));
-app.use("/api/ai", requireAuth, requireAdmin, aiRouter(db, agentKeySecret));
+const officialModels = new OfficialModels(db, agentKeySecret);
+app.use("/api/ai", requireAuth, requireAdmin, aiRouter(db, agentKeySecret, officialModels));
+const telegramAi = new TelegramAi({
+  db,
+  secret: agentKeySecret,
+  token: () => loadTelegramConfig().token,
+  ready: () => !isRestoring,
+  request: async (user, routePath, body) => {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new WorkspaceError(503, "server_not_ready");
+    return fetch(`http://127.0.0.1:${address.port}/api/ai${routePath}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${signToken(user, env.JWT_SECRET)}` },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(3 * 60 * 60_000 + 60_000),
+    });
+  },
+  stream: (config, body, signal, onDelta) => config.officialProvider
+    ? officialModels.stream(config, body, signal, onDelta)
+    : streamModel(config, body, signal, onDelta),
+});
+app.use("/api/admin/telegram/ai", requireAuth, requireAdmin, telegramAi.router);
 app.use("/api/certificates", requireAuth, requireAdmin, certificateRouter(db, agentKeySecret, {
   CERT_EMAIL: process.env.CERT_EMAIL,
   CF_Token: process.env.CF_Token,
@@ -1776,6 +1805,7 @@ if (fs.existsSync(webDist)) {
 server.listen(env.PORT, () => {
   // eslint-disable-next-line no-console
   console.log(`yaws server listening on http://localhost:${env.PORT}`);
+  telegramAi.start();
 });
 
 try {

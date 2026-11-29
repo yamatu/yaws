@@ -1735,3 +1735,42 @@ browserTest("pictures, steering and folded steps survive a reload", async ({ pag
   await expect(page.locator(".ai-image-viewer")).toHaveCount(0);
   expect(failures).toEqual([]);
 });
+
+browserTest("Telegram AI settings save user permissions and shortcut buttons", async ({ page }) => {
+  let saved;
+  const state = {
+    enabled: false, allowedUserIds: [], root: "/", commands: [],
+    configured: true, running: false, botName: "fixture_bot", error: "",
+    defaults: { root: "/", commands: [] },
+  };
+  await page.route("**/api/admin/telegram/settings", (route) => route.fulfill({ json: {
+    enabled: false, botTokenMasked: "test...test", chatId: "", offlineAfterMin: 5,
+    expiryWarnDays: 10, notifyOffline: true, notifyOnline: true, notifyExpiry: true, configured: true,
+  } }));
+  await page.route("**/api/admin/telegram/ai/settings", async (route) => {
+    if (route.request().method() === "PUT") {
+      saved = route.request().postDataJSON();
+      Object.assign(state, saved);
+      await route.fulfill({ json: { ok: true } });
+    } else await route.fulfill({ json: state });
+  });
+  await page.goto(f.url + "/login");
+  await page.evaluate((token) => localStorage.setItem("yaws_token", token), f.token);
+  await page.goto(f.url + "/app/settings");
+  await page.getByRole("heading", { name: "Telegram AI 对话", exact: true }).waitFor();
+  const panel = page.locator("section").filter({ has: page.getByRole("heading", { name: "Telegram AI 对话", exact: true }) });
+  await panel.getByLabel("启用 Telegram AI 对话").check();
+  await panel.getByRole("textbox", { name: "允许的 Telegram 用户 ID" }).fill("12345\n67890");
+  await panel.getByRole("textbox", { name: "服务器默认工作目录" }).fill("/srv/app");
+  await panel.getByRole("button", { name: "添加快捷指令" }).click();
+  await panel.getByRole("textbox", { name: "指令名", exact: true }).fill("health");
+  await panel.getByRole("textbox", { name: "按钮文字", exact: true }).fill("巡检");
+  await panel.getByRole("textbox", { name: "发送给 AI 的指令", exact: true }).fill("检查磁盘和内存");
+  await panel.getByRole("button", { name: "保存 Telegram AI 设置" }).click();
+  await expect(panel.getByRole("status")).toContainText("已保存");
+  expect(saved).toEqual({ enabled: true, allowedUserIds: ["12345", "67890"], root: "/srv/app",
+    commands: [{ command: "health", label: "巡检", prompt: "检查磁盘和内存" }] });
+  await page.reload();
+  await expect(panel.getByRole("textbox", { name: "服务器默认工作目录" })).toHaveValue("/srv/app");
+  await expect(panel.getByRole("textbox", { name: "按钮文字", exact: true })).toHaveValue("巡检");
+});

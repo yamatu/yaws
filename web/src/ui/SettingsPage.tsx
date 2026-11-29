@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { apiFetch, apiFetchBlob } from "./api";
 import { getToken, setToken } from "./auth";
 import { useDocumentTitle } from "./documentTitle";
+import { TelegramAiSettings } from "./TelegramAiSettings";
 
 type TelegramSettings = {
   enabled: boolean;
@@ -529,6 +530,7 @@ export function SettingsPage() {
           </button>
         </div>
       </div>
+      <TelegramAiSettings />
     </div>
   );
 }
