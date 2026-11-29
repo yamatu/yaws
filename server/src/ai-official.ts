@@ -21,6 +21,7 @@ import {
   githubCopilotProvider,
 } from "@earendil-works/pi-ai/providers/github-copilot";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import { antigravityModel, createAntigravityProvider, discoverAntigravityModels } from "./ai-antigravity.js";
 import { encryptText, decryptText } from "./crypto.js";
 import type { Db } from "./db.js";
 import { WorkspaceError } from "./ssh.js";
@@ -29,7 +30,7 @@ import type { ModelDelta, ModelTurn } from "./ai.js";
 
 /** These are the built-in pi providers we have tested with the yaws tool loop. */
 export const OFFICIAL_PROVIDERS = [
-  "openai-codex", "anthropic", "github-copilot", "openrouter",
+  "openai-codex", "anthropic", "github-copilot", "openrouter", "antigravity",
 ] as const;
 export type OfficialProvider = (typeof OFFICIAL_PROVIDERS)[number];
 export function officialProvider(id: string): id is OfficialProvider {
@@ -39,7 +40,7 @@ export function officialProvider(id: string): id is OfficialProvider {
 /** Official endpoints/models are never supplied by the browser. */
 const providers = new Map<string, Provider>(
   [openaiCodexProvider(), anthropicProvider(), githubCopilotProvider(),
-    openrouterProvider()].map((provider) => [provider.id, provider]),
+    openrouterProvider(), createAntigravityProvider()].map((provider) => [provider.id, provider]),
 );
 export function officialCatalog() {
   return OFFICIAL_PROVIDERS.map((id) => {
@@ -60,7 +61,7 @@ export function officialModel(id: string, model: string): Model<Api> | undefined
 export function checkOfficialConfig(config: AIConfig) {
   const id = config.officialProvider;
   if (!id) return;
-  if (!officialProvider(id) || !officialModel(id, config.model))
+  if (!officialProvider(id) || !(id === "antigravity" ? antigravityModel(config.model) : officialModel(id, config.model)))
     throw new WorkspaceError(400, "official_model_invalid");
   if (
     config.baseUrl !== providers.get(id)!.baseUrl ||
@@ -183,6 +184,12 @@ export class OfficialModels {
     const catalog = officialCatalog();
     return Promise.all(catalog.map(async (item) => {
       const credential = await this.credentials.read(item.id);
+      let discoveredModels = item.models;
+      if (item.id === "antigravity" && credential?.type === "oauth") {
+        try {
+          discoveredModels = await discoverAntigravityModels(credential.access);
+        } catch { /* Keep the last known catalog if the upstream is temporarily unavailable. */ }
+      }
       const available = providers.get(item.id)!.filterModels?.(
         providers.get(item.id)!.getModels(), credential,
       );
@@ -191,7 +198,7 @@ export class OfficialModels {
         connected: !!credential,
         // Copilot's account can have fewer models enabled than the catalog.
         models: available?.map((model) => ({ id: model.id, name: model.name }))
-          ?? item.models,
+          ?? discoveredModels,
       };
     }));
   }
@@ -232,6 +239,7 @@ export class OfficialModels {
         else if (!login.pending) login.event = event;
       },
       prompt: async (prompt) => {
+        if (id === "antigravity" && prompt.type === "manual_code") return this.prompt(login, { ...prompt, type: "text" });
         // Device authorization works across computers; unlike a loopback
         // callback, it does not require the browser to run on the panel host.
         if (id === "openai-codex" && prompt.type === "select") {
@@ -324,7 +332,9 @@ export class OfficialModels {
     onDelta: (delta: ModelDelta) => void,
   ): Promise<ModelTurn> {
     checkOfficialConfig(config);
-    const model = this.models.getModel(config.officialProvider, config.model);
+    const model = config.officialProvider === "antigravity"
+      ? antigravityModel(config.model)
+      : this.models.getModel(config.officialProvider, config.model);
     if (!model) throw new WorkspaceError(400, "official_model_invalid");
     if (!await this.credentials.read(config.officialProvider))
       throw new WorkspaceError(409, "official_not_logged_in");
@@ -410,6 +420,7 @@ const AUTH_HOSTS: Record<OfficialProvider, string> = {
   anthropic: "claude.ai",
   "github-copilot": "github.com",
   openrouter: "openrouter.ai",
+  antigravity: "accounts.google.com",
 };
 function safeAuthUrl(value: string, id: OfficialProvider) {
   try {

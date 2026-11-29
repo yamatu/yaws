@@ -83,6 +83,10 @@ test("pi official login and native model work through authenticated routes", asy
     const providers = (await options.json()).providers;
     assert.ok(providers.some((item) => item.id === "openai-codex"));
     assert.equal(providers.find((item) => item.id === "openai-codex").connected, false);
+    const antigravity = providers.find((item) => item.id === "antigravity");
+    assert.equal(antigravity.name, "Google Antigravity");
+    assert.equal(antigravity.connected, false);
+    assert.ok(antigravity.models.some((model) => model.id === "gemini-4-hydrogen"));
     assert.equal((await fetch(`${f.url}/api/ai/official/providers`,
       { headers: auth(f.viewerToken) })).status, 403);
 
