@@ -129,7 +129,7 @@ type Profile = {
 };
 /** A profile being edited: `apiKey` empty keeps the stored key unless dropped. */
 type Draft = Profile & { apiKey: string; dropKey: boolean };
-type AutoRun = "off" | "read" | "all";
+type AutoRun = "off" | "read" | "all" | "full";
 type Tool = {
   id: string;
   name: string;
@@ -192,6 +192,7 @@ export const AUTO_RUN_KEY = "yaws.ai.autorun";
 export const AUTO_RUN_MODES: Array<{ value: AutoRun; label: string }> = [
   { value: "read", label: "只读命令自动执行（推荐）" },
   { value: "all", label: "修改类命令也自动执行" },
+  { value: "full", label: "全自动执行（包括操作卡片）" },
   { value: "off", label: "每条命令都先确认" },
 ];
 /**
@@ -212,7 +213,7 @@ const EXAMPLES = [
 export function storedAutoRun(): AutoRun {
   try {
     const value = localStorage.getItem(AUTO_RUN_KEY);
-    if (value === "off" || value === "read" || value === "all") return value;
+    if (value === "off" || value === "read" || value === "all" || value === "full") return value;
   } catch {
     // private mode
   }
@@ -1746,7 +1747,7 @@ export function AiChat({
           : action === "revert"
             ? `撤销对${where} ${proposal.path} 的修改？`
             : `忽略这条待确认操作？`;
-      if (!window.confirm(confirmText)) return;
+      if (autoRun !== "full" && !window.confirm(confirmText)) return;
       setError("");
       setNotice("");
       try {
@@ -1786,7 +1787,7 @@ export function AiChat({
         setError(workspaceError(e));
       }
     },
-    [machineId, root, updateProposal],
+    [autoRun, machineId, root, updateProposal],
   );
 
   const pendingList = useMemo(
@@ -2994,7 +2995,7 @@ export function AiChat({
             : enterPref === "newline"
               ? "回车换行，Shift+回车 / Ctrl+回车发送。"
               : "回车发送，Shift+回车换行。"}
-          运行中发送是“插话”（做完当前这一步就读到），也可以选“排队”等结束后再发；图片可以粘贴、拖入或点图片按钮添加。危险命令（rm -rf、mkfs、改密码等）永远需要确认；凭据文件不会被读取。
+          运行中发送是“插话”（做完当前这一步就读到），也可以选“排队”等结束后再发；图片可以粘贴、拖入或点图片按钮添加。全自动模式会直接执行操作卡片，请确认工作目录和目标主机；凭据文件不会被读取。
         </div>
         <button
           type="button"

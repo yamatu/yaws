@@ -1451,7 +1451,7 @@ export function aiRouter(
       const proposal = db
         .prepare(
           `SELECT p.* FROM ai_proposals p JOIN ai_runs r ON r.id = p.run_id
-      WHERE p.id = ? AND r.machine_id = ? AND r.user_id = ? AND r.status = 'completed'`,
+      WHERE p.id = ? AND r.machine_id = ? AND r.user_id = ? AND r.status IN ('running', 'completed')`,
         )
         .get(req.params.proposalId, machineId, userId) as Proposal | undefined;
       if (!proposal) throw new WorkspaceError(404, "not_found");

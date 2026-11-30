@@ -251,7 +251,7 @@ const ChatBody = z.object({
   message: z.string().trim().max(12000).default(""),
   images: ChatImages,
   root: z.string().min(1).max(4096),
-  autoRun: z.enum(["off", "read", "all"]).default("read"),
+  autoRun: z.enum(["off", "read", "all", "full"]).default("read"),
   /** Empty means "whichever profile is active". */
   profileId: z.string().max(64).default(""),
   /**
@@ -1916,7 +1916,7 @@ async function execute(
     if (!command) return { error: "command_required" };
     const kind: CommandClass = classifyCommand(command);
     const purpose = (args.purpose as string) ?? "";
-    if (kind === "dangerous" || !autoRuns(autoRun, kind)) {
+    if (!autoRuns(autoRun, kind)) {
       const proposalId = randomUUID();
       db.prepare(
         "INSERT INTO ai_proposals(id,run_id,kind,path,before_text,after_text,revision,machine_id) VALUES (?,?,'command',?,?,?,'',?)",

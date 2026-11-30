@@ -6,7 +6,7 @@
  * conservative: a command we do not recognise counts as a mutation.
  */
 export type CommandClass = "read" | "write" | "dangerous";
-export type AutoRunMode = "off" | "read" | "all";
+export type AutoRunMode = "off" | "read" | "all" | "full";
 
 /** Filters that only print information. Interpreter-ish tools are intentionally absent. */
 export const READ_ONLY_COMMANDS = new Set([
@@ -284,7 +284,9 @@ export function isDangerousCommand(command: string): boolean {
  * dangerous commands always wait for the operator.
  */
 export function autoRuns(mode: AutoRunMode, kind: CommandClass): boolean {
-  if (kind === "dangerous" || mode === "off") return false;
+  if (mode === "off") return false;
+  if (mode === "full") return true;
+  if (kind === "dangerous") return false;
   return mode === "all" || kind === "read";
 }
 
@@ -296,6 +298,7 @@ export function secretPath(value: string): boolean {
 }
 
 export function autoRunLabel(mode: AutoRunMode): string {
+  if (mode === "full") return "全自动执行（包括操作卡片）";
   if (mode === "all") return "修改类命令也自动执行";
   if (mode === "read") return "只读命令自动执行";
   return "每条命令都需要确认";
