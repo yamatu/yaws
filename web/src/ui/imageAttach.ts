@@ -22,7 +22,7 @@ export function keepOriginal(type: string, bytes: number, w: number, h: number) 
   return KEEP_TYPES.includes(type) && bytes <= KEEP_BYTES && Math.max(w, h) <= MAX_EDGE;
 }
 
-function toBase64(buffer: ArrayBuffer) {
+export function toBase64(buffer: ArrayBuffer) {
   const bytes = new Uint8Array(buffer);
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000)

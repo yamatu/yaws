@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ImageOff, X } from "lucide-react";
 import { getToken } from "./auth";
+import { toBase64 } from "./imageAttach";
 
 /** A picture in the transcript: a local data URL, or a stored image id. */
 export type ImageRef = { src?: string; id?: string };
@@ -26,6 +27,20 @@ function serverImage(conversationId: string, id: string): Promise<string> {
     cache.set(key, hit);
   }
   return hit;
+}
+
+/** The bytes of a transcript picture, so it can go back into the input box. */
+export async function imageData(
+  image: ImageRef,
+  conversationId: string,
+): Promise<{ mime: string; data: string }> {
+  const inline = image.src?.match(/^data:([^;,]+);base64,(.*)$/s);
+  if (inline) return { mime: inline[1], data: inline[2] };
+  let url = image.src;
+  if (!url && image.id && conversationId) url = await serverImage(conversationId, image.id);
+  if (!url) throw new Error("image_unreadable");
+  const blob = await (await fetch(url)).blob();
+  return { mime: blob.type || "image/png", data: toBase64(await blob.arrayBuffer()) };
 }
 
 function useImageSrc(image: ImageRef, conversationId: string) {

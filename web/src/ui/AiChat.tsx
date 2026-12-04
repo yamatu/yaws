@@ -64,7 +64,7 @@ import {
   prepareImage,
   type Attachment,
 } from "./imageAttach";
-import { ImageStrip, ImageViewer, type ImageRef } from "./ChatImages";
+import { ImageStrip, ImageViewer, imageData, type ImageRef } from "./ChatImages";
 import { groupSteps, stepSummary } from "./chatGroups";
 import {
   type Progress,
@@ -337,7 +337,7 @@ const TOOL_STATE: Record<Tool["state"], string> = {
  *  changes when a handler does, so an unchanged row can skip re-rendering. */
 type RowActions = {
   copy: (key: string, text: string) => void;
-  edit: (text: string) => void;
+  edit: (text: string, images: ImageRef[], conversationId: string) => void;
   openImage: (url: string) => void;
   toggle: (key: string, open: boolean, thinking: boolean) => void;
   decide: (proposal: Proposal, action: "apply" | "revert" | "reject") => void;
@@ -417,7 +417,7 @@ const Row = memo(function Row({
             type="button"
             title="放回输入框修改后再问"
             aria-label="编辑后重新提问"
-            onClick={() => ctx.actions.edit(entry.text)}
+            onClick={() => ctx.actions.edit(entry.text, entry.images ?? [], ctx.conversationId)}
           >
             <PencilLine size={13} />
           </button>
@@ -1563,7 +1563,7 @@ export function AiChat({
   async function steerBox() {
     const message = input.trim();
     const images = attachments;
-    if (!message && !images.length) return;
+    if (attaching || (!message && !images.length)) return;
     if (builtinCommand(message)) return void send();
     const runId = attached.current.runId;
     if (!runId || !conversationId) {
@@ -1611,6 +1611,7 @@ export function AiChat({
     const fromBox = text === undefined;
     const message = (text ?? input).trim();
     const images = fromBox ? attachments : (queuedImages ?? []);
+    if (fromBox && attaching) return;
     if (!message && !images.length) return;
     const builtin = images.length ? null : builtinCommand(message);
     if (builtin) {
@@ -1916,7 +1917,8 @@ export function AiChat({
     window.setTimeout(() => setCopied((old) => (old === key ? "" : old)), 1500);
   }, []);
 
-  const editPrompt = useCallback((text: string) => {
+  const editLoad = useRef(0);
+  const editPrompt = useCallback((text: string, images: ImageRef[], conversationId: string) => {
     setInput(text);
     cursor.current = NEW_CURSOR;
     requestAnimationFrame(() => {
@@ -1925,6 +1927,25 @@ export function AiChat({
       node.focus();
       node.setSelectionRange(text.length, text.length);
     });
+    const load = ++editLoad.current;
+    setAttachments([]);
+    setAttaching(images.length > 0);
+    if (!images.length) return;
+    void (async () => {
+      const loaded: Attachment[] = [];
+      let failed = 0;
+      for (const image of images.slice(0, MAX_IMAGES)) {
+        try {
+          loaded.push({ id: newId(), ...(await imageData(image, conversationId)) });
+        } catch {
+          failed++;
+        }
+      }
+      if (load !== editLoad.current) return;
+      setAttachments(loaded);
+      setAttaching(false);
+      if (failed) setError(`有 ${failed} 张图片没能取回，请重新添加`);
+    })();
   }, []);
 
   /** Folds or unfolds one tool card or thinking block. */
@@ -2981,7 +3002,7 @@ export function AiChat({
                 className="yaws-btn-primary tool-text"
                 type="submit"
                 aria-label="发送"
-                disabled={!hasContent}
+                disabled={!hasContent || attaching}
               >
                 <Send size={16} />
                 <span className="ai-btn-label">发送</span>
