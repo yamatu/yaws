@@ -241,8 +241,8 @@ export function FileWorkspace({
     }
   }
   async function sendFile(selected: globalThis.File) {
-    if (selected.size > 8 * 1024 * 1024) {
-      setError("上传文件最大 8 MiB");
+    if (selected.size > 200 * 1024 * 1024) {
+      setError("上传文件最大 200 MiB");
       return;
     }
     setBusy(true);

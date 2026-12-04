@@ -5,7 +5,9 @@ import type { Db } from "./db.js";
 import { connectMachine, WorkspaceError, shellQuote } from "./ssh.js";
 
 export const TEXT_LIMIT = 512 * 1024;
-export const FILE_LIMIT = 8 * 1024 * 1024;
+export const FILE_LIMIT = 200 * 1024 * 1024;
+/** Uploads and downloads of large files need far longer than browsing does. */
+export const TRANSFER_TIMEOUT = 15 * 60_000;
 export const BACKUP_KEEP = 3;
 export const revision = (data: Buffer) =>
   createHash("sha256").update(data).digest("hex");
@@ -121,7 +123,9 @@ export class RemoteFiles {
       const chunks: Buffer[] = [];
       let offset = 0;
       while (offset <= limit) {
-        const buffer = Buffer.alloc(Math.min(32768, limit + 1 - offset));
+        // ssh2 splits a long read into protocol-sized requests itself; asking
+        // for more per call keeps a large download from taking thousands of round trips.
+        const buffer = Buffer.alloc(Math.min(256 * 1024, limit + 1 - offset));
         const n = await new Promise<number>((resolve, reject) =>
           this.sftp.read(
             handle,
@@ -303,6 +307,7 @@ export async function withFiles<T>(
   secret: string,
   fn: (files: RemoteFiles) => Promise<T>,
   signal?: AbortSignal,
+  timeout = 45000,
 ): Promise<T> {
   if (
     (activeByMachine.get(machineId) ?? 0) >= 4 ||
@@ -327,7 +332,7 @@ export async function withFiles<T>(
         timer = setTimeout(() => {
           ctrl.abort();
           reject(new WorkspaceError(504, "workspace_timeout"));
-        }, 45000);
+        }, timeout);
       }),
     ]);
   } finally {

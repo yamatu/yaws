@@ -13,6 +13,7 @@ import {
   lockedWrite,
   TEXT_LIMIT,
   FILE_LIMIT,
+  TRANSFER_TIMEOUT,
   remotePath,
 } from "./files.js";
 import { collectSystemStats } from "./system-stats.js";
@@ -292,6 +293,7 @@ export function workspaceRouter(db: Db, secret: string) {
           );
         },
         requestSignal(res),
+        TRANSFER_TIMEOUT,
       );
       audit(db, id(req), uid(req), "file_upload", target);
       res.json(result);
@@ -307,6 +309,7 @@ export function workspaceRouter(db: Db, secret: string) {
         secret,
         (files) => files.read(target, FILE_LIMIT),
         requestSignal(res),
+        TRANSFER_TIMEOUT,
       );
       res.setHeader("content-type", "application/octet-stream");
       res.setHeader(
