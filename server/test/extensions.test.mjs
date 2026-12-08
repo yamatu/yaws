@@ -125,7 +125,7 @@ test("extension sources", async (t) => {
     });
     assert.deepEqual(parseExtensionSource("git:github.com/user/repo@v1"), {
       kind: "git",
-      url: "github.com/user/repo",
+      url: "https://github.com/user/repo",
       ref: "v1",
     });
     assert.deepEqual(parseExtensionSource("https://github.com/user/repo"), {
@@ -135,8 +135,36 @@ test("extension sources", async (t) => {
     });
   });
 
+  await t.test("accepts GitHub .git, scp and credentialed urls", () => {
+    assert.deepEqual(parseExtensionSource("https://github.com/user/repo.git"), {
+      kind: "git",
+      url: "https://github.com/user/repo.git",
+      ref: "",
+    });
+    assert.deepEqual(parseExtensionSource("git:github.com/user/repo.git@feature/x"), {
+      kind: "git",
+      url: "https://github.com/user/repo.git",
+      ref: "feature/x",
+    });
+    assert.deepEqual(parseExtensionSource("git@github.com:user/repo.git"), {
+      kind: "git",
+      url: "git@github.com:user/repo.git",
+      ref: "",
+    });
+    assert.deepEqual(parseExtensionSource("git:git@github.com:user/repo.git@v2"), {
+      kind: "git",
+      url: "git@github.com:user/repo.git",
+      ref: "v2",
+    });
+    assert.deepEqual(parseExtensionSource("https://x:tok@github.com/user/repo.git"), {
+      kind: "git",
+      url: "https://x:tok@github.com/user/repo.git",
+      ref: "",
+    });
+  });
+
   await t.test("rejects specs that could reach the shell", () => {
-    for (const source of ["", "   ", "npm:--evil", "npm:a;rm -rf /", "git:github.com/a b"])
+    for (const source of ["", "   ", "npm:--evil", "npm:a;rm -rf /", "git:github.com/a b", "git:-uevil/x"])
       assert.throws(() => parseExtensionSource(source), /extension_source_invalid/);
   });
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   ChevronRight,
+  Download,
   LoaderCircle,
   Plus,
   Trash2,
@@ -161,6 +162,8 @@ export function McpSettings() {
   const [editingId, setEditingId] = useState("");
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [source, setSource] = useState("");
+  const [installing, setInstalling] = useState(false);
   const [tools, setTools] = useState<string[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -239,6 +242,33 @@ export function McpSettings() {
     }
   }
 
+  async function install() {
+    const value = source.trim();
+    if (!value) return;
+    setInstalling(true);
+    setError("");
+    setNotice("");
+    setTools(null);
+    try {
+      const data = await apiFetch<{ servers: McpServer[]; installed: string }>(
+        "/api/ai/mcp/install",
+        { method: "POST", body: JSON.stringify({ source: value }) },
+      );
+      const added = data.servers.find((server) => server.id === data.installed);
+      // Only the new entry is taken from the server, so unsaved edits stay.
+      if (added) {
+        setServers((old) => [...old.filter((server) => server.id !== added.id), toDraft(added)]);
+        setEditingId(added.id);
+      }
+      setSource("");
+      setNotice("已从仓库安装并保存，可以点“测试连接”；需要密钥的请在环境变量里填写后保存");
+    } catch (e) {
+      setError(workspaceError(e));
+    } finally {
+      setInstalling(false);
+    }
+  }
+
   async function test() {
     if (!current) return;
     setTesting(true);
@@ -262,8 +292,10 @@ export function McpSettings() {
       className="mcp-settings"
       onKeyDown={(e) => {
         // Enter inside an MCP field must not submit the surrounding profile form.
-        if ((e.target as HTMLElement).tagName === "INPUT" && e.key === "Enter")
+        if ((e.target as HTMLElement).tagName === "INPUT" && e.key === "Enter") {
           e.preventDefault();
+          if ((e.target as HTMLElement).dataset.mcpInstall) void install();
+        }
       }}
     >
       <div className="ai-profiles-top">
@@ -275,6 +307,32 @@ export function McpSettings() {
           添加服务
         </button>
       </div>
+      <div className="mcp-pair-row ext-install-row">
+        <input
+          className="yaws-input"
+          data-mcp-install="1"
+          placeholder="https://github.com/user/mcp-server.git"
+          value={source}
+          onChange={(e) => setSource(e.target.value)}
+        />
+        <button
+          type="button"
+          className="yaws-btn tool-text"
+          disabled={installing || !source.trim()}
+          onClick={() => void install()}
+        >
+          {installing ? (
+            <LoaderCircle size={15} className="spin" />
+          ) : (
+            <Download size={15} />
+          )}
+          从仓库安装
+        </button>
+      </div>
+      <p className="mcp-hint">
+        支持 GitHub 的 .git 地址、git:github.com/user/repo@分支 和 git@github.com:user/repo.git；
+        服务器会克隆、安装依赖并自动识别启动命令（Node 或 Python/uv 项目）。
+      </p>
       <div className="ai-profile-list">
         {servers.map((server) => (
           <button

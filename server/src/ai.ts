@@ -52,6 +52,7 @@ import {
   readMcpServers,
   writeMcpServers,
 } from "./mcp.js";
+import { installMcpFromGit } from "./mcp-install.js";
 
 const Config = AIConfigSchema;
 export type { AIConfig };
@@ -73,6 +74,7 @@ const McpBody = z.object({
   servers: z.array(MCPServerSchema).max(50),
 });
 const McpTestBody = z.object({ server: MCPServerSchema });
+const McpInstallBody = z.object({ source: z.string().min(1).max(500) });
 const ExtensionInstallBody = z.object({ source: z.string().min(1).max(500) });
 const ExtensionRef = z.object({ id: z.string().min(1).max(48) });
 const ExtensionsBody = z.object({
@@ -974,6 +976,22 @@ export function aiRouter(
         // Surface why the handshake failed instead of a bare 500.
         throw new WorkspaceError(502, (e as Error).message || "mcp_test_failed");
       }
+    }),
+  );
+  // Clones a git repository (GitHub `.git` URL etc.) and mounts it as a stdio
+  // MCP server with the launch command filled in.
+  router.post(
+    "/mcp/install",
+    route(async (req, res) => {
+      const { source } = McpInstallBody.parse(req.body);
+      const list = readMcpServers(db, secret);
+      if (list.length >= 50) throw new WorkspaceError(400, "mcp_limit");
+      const server = await installMcpFromGit(path.join(extensionRoot, "mcp"), source);
+      if (list.some((item) => item.command === server.command && JSON.stringify(item.args) === JSON.stringify(server.args)))
+        throw new WorkspaceError(409, "duplicate_mcp_server");
+      writeMcpServers(db, secret, [...list, server]);
+      mcp.invalidate();
+      res.json({ ...publicMcpServers([...list, server]), installed: server.id });
     }),
   );
   // Extension packages: pi-style bundles that add tools, skills and prompt

@@ -232,3 +232,71 @@ test("mcp", async (t) => {
     }
   });
 });
+
+test("mcp install from git", async (t) => {
+  const { checkoutGit } = await import("../src/extensions.js");
+  const { detectMcpLaunch } = await import("../src/mcp-install.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const { execFileSync } = await import("node:child_process");
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "yaws-mcp-git-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  await t.test("clones, builds and launches a node MCP repository", async () => {
+    // An upstream-like repo: the compiled entry only exists after `npm run build`.
+    const repo = path.join(scratch, "demo-mcp");
+    fs.mkdirSync(repo);
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({
+        name: "@acme/demo-mcp",
+        bin: { "demo-mcp": "build/index.mjs" },
+        scripts: { build: "node build.mjs" },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(repo, "build.mjs"),
+      'import fs from "node:fs";\nfs.mkdirSync("build", { recursive: true });\nfs.copyFileSync("src.mjs", "build/index.mjs");\n',
+    );
+    fs.copyFileSync(path.join(here, "fixtures", "mcp-stdio.mjs"), path.join(repo, "src.mjs"));
+    const git = (...args) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+    git("init", "-q");
+    git("add", ".");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+
+    const dir = await checkoutGit(path.join(scratch, "home"), {
+      url: repo.split(path.sep).join("/"),
+      ref: "",
+    });
+    assert.ok(fs.existsSync(path.join(dir, ".git")));
+    const launch = await detectMcpLaunch(dir);
+    assert.equal(launch.name, "@acme/demo-mcp");
+    assert.equal(launch.command, process.execPath);
+    assert.equal(launch.args[0], path.join(dir, "build", "index.mjs"));
+    const probe = await probeMcpServer(
+      server({ command: launch.command, args: launch.args }),
+    );
+    assert.ok(probe.tools.includes("echo"), JSON.stringify(probe.tools));
+  });
+
+  await t.test("reads the console script of a python MCP repository", async () => {
+    const repo = path.join(scratch, "py-mcp");
+    fs.mkdirSync(repo);
+    fs.writeFileSync(
+      path.join(repo, "pyproject.toml"),
+      '[project]\nname = "py-mcp"\n\n[project.scripts]\npy-mcp-server = "py_mcp:main"\n\n[build-system]\nrequires = ["hatchling"]\n',
+    );
+    assert.deepEqual(await detectMcpLaunch(repo), {
+      name: "py-mcp",
+      command: "uv",
+      args: ["--directory", repo, "run", "py-mcp-server"],
+    });
+  });
+
+  await t.test("a repo without an entry point is reported, not mounted", async () => {
+    const repo = path.join(scratch, "empty");
+    fs.mkdirSync(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "# nothing\n");
+    await assert.rejects(detectMcpLaunch(repo), /mcp_entry_not_found/);
+  });
+});

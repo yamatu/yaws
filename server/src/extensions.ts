@@ -94,6 +94,37 @@ function splitVersion(spec: string): { name: string; version: string } {
   return { name: spec.slice(0, at), version: spec.slice(at + 1) };
 }
 
+const SCP_GIT = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!\/)/;
+
+/**
+ * Splits `url@ref` for every git form. Only an `@` inside the repository path
+ * counts as the ref, so `git@host:` and `user:token@host/` stay in the URL.
+ */
+function splitGitRef(spec: string): { url: string; ref: string } {
+  let pathStart: number;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(spec);
+  if (scheme) pathStart = spec.indexOf("/", scheme[0].length);
+  else if (SCP_GIT.test(spec)) pathStart = spec.indexOf(":") + 1;
+  else pathStart = spec.indexOf("/");
+  if (pathStart < 0) return { url: spec, ref: "" };
+  const at = spec.lastIndexOf("@");
+  if (at <= pathStart) return { url: spec, ref: "" };
+  return { url: spec.slice(0, at), ref: spec.slice(at + 1) };
+}
+
+function gitSource(spec: string): ExtensionSource {
+  const { url: raw, ref } = splitGitRef(spec);
+  if (!GIT_URL.test(raw) || !raw.includes("/") || raw.startsWith("-"))
+    throw new WorkspaceError(400, "extension_source_invalid");
+  if (ref && !/^[A-Za-z0-9._/-]+$/.test(ref))
+    throw new WorkspaceError(400, "extension_source_invalid");
+  // `git:github.com/user/repo` has no scheme, which git would read as a local
+  // path; scp-style `git@host:user/repo` is already a valid remote.
+  const url =
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || SCP_GIT.test(raw) ? raw : `https://${raw}`;
+  return { kind: "git", url, ref };
+}
+
 /**
  * Reads a source string the way pi does: `npm:` specs, `git:` or protocol URLs,
  * and anything else as a local path. Throws `extension_source_invalid`.
@@ -108,20 +139,9 @@ export function parseExtensionSource(raw: string): ExtensionSource {
     const { name } = splitVersion(spec);
     return { kind: "npm", spec, name };
   }
-  if (source.startsWith("git:")) {
-    const rest = source.slice(4).trim();
-    const { name: url, version: ref } = splitVersion(rest);
-    if (!GIT_URL.test(url) || !url.includes("/"))
-      throw new WorkspaceError(400, "extension_source_invalid");
-    if (ref && !/^[A-Za-z0-9._/-]+$/.test(ref))
-      throw new WorkspaceError(400, "extension_source_invalid");
-    return { kind: "git", url, ref };
-  }
-  if (/^(https?|ssh|git):\/\//.test(source)) {
-    const { name: url, version: ref } = splitVersion(source);
-    if (!GIT_URL.test(url)) throw new WorkspaceError(400, "extension_source_invalid");
-    return { kind: "git", url, ref };
-  }
+  if (/^(https?|ssh|git):\/\//.test(source) || SCP_GIT.test(source))
+    return gitSource(source);
+  if (source.startsWith("git:")) return gitSource(source.slice(4).trim());
   if (source.length > 400 || /[\0\r\n]/.test(source))
     throw new WorkspaceError(400, "extension_source_invalid");
   return { kind: "local", dir: source };
@@ -631,25 +651,38 @@ async function materialize(
       manifest: { ...conventionPaths(dir), ...manifest },
     };
   }
+  const home = await checkoutGit(root, source);
+  const pkg = readJson(path.join(home, "package.json"));
+  const manifest = pkg ? readManifest(pkg) : {};
+  return {
+    dir: home,
+    name: manifest.name || path.basename(home).replace(/\.git$/i, ""),
+    manifest: { ...conventionPaths(home), ...manifest },
+  };
+}
+
+/** Clones a git source once and installs its npm dependencies on first use. */
+export async function checkoutGit(
+  root: string,
+  source: { url: string; ref: string },
+): Promise<string> {
   const home = gitHome(root, source.url);
   fs.mkdirSync(path.dirname(home), { recursive: true });
   if (!fs.existsSync(path.join(home, ".git"))) {
     fs.rmSync(home, { recursive: true, force: true });
     const args = ["clone", "--depth", "1"];
     if (source.ref) args.push("--branch", source.ref);
-    args.push(source.url, home);
+    args.push("--", source.url, home);
     await runCommand("git", args, root, INSTALL_TIMEOUT_MS);
   }
-  const pkg = readJson(path.join(home, "package.json"));
-  // Dependencies are installed once, on the first load after the clone.
-  if (pkg && !fs.existsSync(path.join(home, "node_modules")))
-    await runCommand(npmCommand(), ["install", "--no-audit", "--no-fund", "--loglevel=error"], home, INSTALL_TIMEOUT_MS, process.platform === "win32");
-  const manifest = pkg ? readManifest(pkg) : {};
-  return {
-    dir: home,
-    name: manifest.name || path.basename(home),
-    manifest: { ...conventionPaths(home), ...manifest },
-  };
+  if (fs.existsSync(path.join(home, "package.json")) && !fs.existsSync(path.join(home, "node_modules")))
+    await runNpm(["install", "--no-audit", "--no-fund", "--loglevel=error"], home);
+  return home;
+}
+
+/** npm is a .cmd shim on Windows, which needs a shell; callers pass fixed args. */
+export function runNpm(args: string[], cwd: string): Promise<string> {
+  return runCommand(npmCommand(), args, cwd, INSTALL_TIMEOUT_MS, process.platform === "win32");
 }
 
 /** Checkout directories for managed sources, shared by install and remove. */
@@ -658,11 +691,14 @@ function npmHome(root: string, spec: string): string {
 }
 
 function gitHome(root: string, url: string): string {
-  return path.join(
-    root,
-    "git",
-    ...url.replace(/^[a-z]+:\/\//i, "").split("/").filter(Boolean),
-  );
+  // Drop the scheme and any `user[:token]@`, and turn scp's `host:path` into
+  // `host/path`, so the checkout path never holds credentials or a colon.
+  const location = url
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .replace(/^[^/@]*@/, "")
+    .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
+    .replace(/^([^/:]+):(\d+)\//, "$1_$2/");
+  return path.join(root, "git", ...location.split("/").filter((part) => part && part !== "." && part !== ".."));
 }
 
 function npmCommand(): string {

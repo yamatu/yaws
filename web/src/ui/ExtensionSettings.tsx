@@ -57,7 +57,7 @@ const EMPTY: ExtensionState = {
   errors: [],
 };
 
-const EXAMPLES = ["/path/to/my-extension", "npm:yaws-extension-example", "git:github.com/user/yaws-ext"];
+const EXAMPLES = ["/path/to/my-extension", "npm:yaws-extension-example", "https://github.com/user/yaws-ext.git"];
 
 /**
  * Extension package settings. Rendered inside the AI settings form, so every

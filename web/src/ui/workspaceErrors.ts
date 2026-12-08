@@ -100,6 +100,10 @@ const errors: Record<string, string> = {
   mcp_call_failed: "调用 MCP 工具失败",
   mcp_invalid_tool_list: "MCP 服务返回的工具列表无法解析",
   mcp_no_response: "MCP 服务没有返回结果",
+  mcp_source_invalid: "请填写 git 仓库地址，例如 https://github.com/user/repo.git",
+  mcp_entry_not_found:
+    "仓库已克隆，但没找到 MCP 启动入口（package.json 的 bin/main 或 pyproject 的 scripts），请手动填写启动命令",
+  mcp_limit: "MCP 服务太多了，请先删除不用的",
   extension_source_invalid:
     "扩展包来源无效，请填写本地目录、npm:包名 或 git:仓库地址",
   extension_package_missing: "找不到扩展包目录或入口文件",
