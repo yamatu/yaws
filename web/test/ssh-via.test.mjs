@@ -48,17 +48,25 @@ test("relay helpers", async (t) => {
     assert.equal(viaLabel(hosts, 3), "经由 网关 → 内网 A");
   });
 
-  await t.test("candidates exclude self, loops and chains that are too deep", () => {
-    const ids = (id) => viaCandidates(hosts, id).map((h) => h.id);
-    // Nothing may relay 1 except a free machine: every other host already
-    // reaches it, so naming it would close a loop.
-    assert.deepEqual(ids(1), [5]);
-    // 2 may keep 1 (its current relay), and 3/4 are inside it.
-    assert.deepEqual(ids(2), [1, 5]);
-    assert.deepEqual(ids(3), [1, 2, 5]);
-    // 3 sits behind two relays, so it cannot carry anything else.
-    assert.deepEqual(ids(4), [1, 2, 5]);
-    assert.deepEqual(ids(5), [1, 2]);
+  await t.test("candidates exclude self, loops and chains that are too deep (full tree)", () => {
+    const validTree = [
+      { id: 1, name: "网关", viaMachineId: 0 },
+      { id: 2, name: "内网 A", viaMachineId: 1 },
+      { id: 3, name: "内网 B", viaMachineId: 2 },
+      { id: 5, name: "内网 D", viaMachineId: 0 },
+    ];
+    const ids = (list, id) => viaCandidates(list, id).map((h) => h.id);
+    // 1 already has a 2-hop subtree (1 -> 2 -> 3), so putting 5 in front of 1
+    // would push 3 to 3 relays (> MAX_VIA_DEPTH).
+    assert.deepEqual(ids(validTree, 1), []);
+    // 2 has depth-1 child (3), so 2 can sit behind a direct host (1 or 5), total depth = 2.
+    assert.deepEqual(ids(validTree, 2), [1, 5]);
+    // 3 is a leaf: can sit behind direct (1, 5) or 1-hop (2).
+    assert.deepEqual(ids(validTree, 3), [1, 2, 5]);
+    // 5 is a leaf: can sit behind 1 or 2, NOT behind 3 (already 2 hops deep).
+    assert.deepEqual(ids(validTree, 5), [1, 2]);
+    // 4 is a leaf in `hosts`: 3 already sits behind two relays, so 3 cannot carry 4.
+    assert.deepEqual(ids(hosts, 4), [1, 2, 5]);
   });
 
   await t.test("the depth cap matches the server's two hops", () => {

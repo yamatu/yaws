@@ -68,8 +68,21 @@ export function agentBinaryDir(env: Env): string {
   return configured ? path.resolve(configured) : path.join(repoRoot(), "agent", "bin");
 }
 
+const sha256Cache = new Map<string, string>();
+
 export function sha256File(file: string): string {
-  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  try {
+    const stat = fs.statSync(file);
+    const key = `${file}:${stat.size}:${stat.mtimeMs}`;
+    const cached = sha256Cache.get(key);
+    if (cached) return cached;
+    const digest = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    if (sha256Cache.size > 32) sha256Cache.clear();
+    sha256Cache.set(key, digest);
+    return digest;
+  } catch {
+    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  }
 }
 
 export type BundledAgent = {

@@ -352,16 +352,28 @@ function assertPortableScript(command) {
   assert.match(command, /\|\| fail 1 /, "each step must report its own failure");
 }
 
+function captureExec(onDone) {
+  return (accept, _reject, info) => {
+    const stream = accept();
+    if (!info.command.includes("sh -s")) {
+      onDone({ command: info.command, stdin: "" }, stream);
+      return;
+    }
+    let stdin = "";
+    stream.on("data", (chunk) => { stdin += chunk.toString("utf8"); });
+    stream.on("end", () => onDone({ command: info.command, stdin }, stream));
+  };
+}
+
 test("the renewal script is portable under a POSIX shell and has no bad trap", async (t) => {
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
       stream.write(scanOutput());
       stream.exit(0);
       stream.end();
-    },
+    }),
   });
   const { api, db, close } = await startApi({ ssh, port, fp, certEnv: cfEnv });
   try {
@@ -369,13 +381,15 @@ test("the renewal script is portable under a POSIX shell and has no bad trap", a
     const id = db.prepare("SELECT id FROM certificate_inventory LIMIT 1").get().id;
     const res = await api("/machine/1/renew", { method: "POST", body: JSON.stringify({ id }) });
     assert.equal(res.status, 200);
-    const issue = commands.find((c) => c.includes("--issue"));
+    const issue = execs.find((c) => c.stdin.includes("--issue"));
     assert.ok(issue, "the renewal must actually invoke acme.sh");
+    // Credentials must go via stdin, never in sudo/exec command line.
+    assert.doesNotMatch(issue.command, /CF_Token=|CF_Key=/);
     // This is the exact failure the operator hit: "证书续期失败（trap: ERR: bad trap）".
-    assert.doesNotMatch(issue, /bad trap/);
-    assertPortableScript(issue);
-    assert.match(issue, /restore\(\)\{/);
-    assert.match(issue, /fail\(\)\{ rc=\$1; shift; restore/);
+    assert.doesNotMatch(issue.stdin, /bad trap/);
+    assertPortableScript(issue.stdin);
+    assert.match(issue.stdin, /restore\(\)\{/);
+    assert.match(issue.stdin, /fail\(\)\{ rc=\$1; shift; restore/);
   } finally { close(); }
 
   // Run the very script we ship through a real dash/ash. `trap x ERR` there dies
@@ -425,12 +439,11 @@ exit 1
 });
 
 test("manual issuance installs to the given paths and records the certificate", async () => {
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
-      if (info.command.includes("openssl x509")) {
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
+      if (rec.command.includes("openssl x509")) {
         // Post-issue probe: report what acme.sh actually wrote.
         stream.write([
           "notAfter=Jan 01 00:00:00 2030 GMT",
@@ -443,7 +456,7 @@ test("manual issuance installs to the given paths and records the certificate", 
       }
       stream.exit(0);
       stream.end();
-    },
+    }),
   });
   const { api, db, close } = await startApi({ ssh, port, fp, certEnv: cfEnv });
   try {
@@ -456,9 +469,11 @@ test("manual issuance installs to the given paths and records the certificate", 
     assert.equal(res.body.reloaded, true);
     assert.deepEqual(res.body.domains, ["shop.example.com", "www.shop.example.com"]);
 
-    const issue = commands.find((c) => c.includes("--issue"));
+    const rec = execs.find((c) => c.stdin.includes("--issue"));
+    assert.ok(rec);
+    assert.doesNotMatch(rec.command, /CF_Token=/);
+    const issue = rec.stdin;
     assertPortableScript(issue);
-    // The script is nested inside `sh -c '...'`, so match the payload not the quoting.
     assert.match(issue, /--issue --dns dns_cf/);
     assert.match(issue, /shop\.example\.com/);
     assert.match(issue, /www\.shop\.example\.com/);
@@ -467,7 +482,7 @@ test("manual issuance installs to the given paths and records the certificate", 
     assert.match(issue, /--force/);
     assert.match(issue, /--fullchain-file "\$CERT"/);
     assert.match(issue, /nginx -t \|\| fail 1 nginx_config_test_failed/);
-    assert.match(issue, /CF_Token=/);
+    assert.match(issue, /export CF_Token=/);
 
     // The issued certificate lands in the inventory so it also auto-renews.
     const row = db.prepare("SELECT cert_path, key_path, domains, expires_at, status FROM certificate_inventory WHERE machine_id=1").get();
@@ -484,15 +499,14 @@ test("manual issuance installs to the given paths and records the certificate", 
 });
 
 test("manual issuance defaults the path to /etc/nginx/ssl and skips nginx when reload is off", async () => {
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
-      if (info.command.includes("openssl x509")) stream.write("subject=CN=*.wild.example.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
+      if (rec.command.includes("openssl x509")) stream.write("subject=CN=*.wild.example.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
       stream.exit(0);
       stream.end();
-    },
+    }),
   });
   const { api, close } = await startApi({ ssh, port, fp, certEnv: cfEnv });
   try {
@@ -501,7 +515,7 @@ test("manual issuance defaults the path to /etc/nginx/ssl and skips nginx when r
     assert.equal(res.body.certPath, "/etc/nginx/ssl/wild.example.com.pem");
     assert.equal(res.body.keyPath, "/etc/nginx/ssl/wild.example.com.key");
     assert.equal(res.body.reloaded, false);
-    const issue = commands.find((c) => c.includes("--issue"));
+    const issue = execs.find((c) => c.stdin.includes("--issue"))?.stdin ?? "";
     assert.doesNotMatch(issue, /nginx -t/);
     assert.doesNotMatch(issue, /systemctl reload nginx/);
   } finally { close(); }
@@ -549,22 +563,21 @@ test("a failing DNS challenge reports the acme.sh/Cloudflare cause, not a trunca
     ...Array.from({ length: 60 }, (_, i) => `[Mon Sep 14 04:28:43 AM BST 2026] padding line ${i} bearer ${token}`),
     "acme_issue_failed",
   ].join("\n");
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
       stream.write(acmeOutput);
       stream.stderr.write(acmeOutput);
       stream.exit(1);
       stream.end();
-    },
+    }),
   });
   const { api, close } = await startApi({ ssh, port, fp, certEnv: { ...cfEnv, CF_Token: token } });
   try {
     const res = await api("/machine/1/issue", { method: "POST", body: JSON.stringify({ domains: ["www.kindanddivine.com"] }) });
     assert.equal(res.status, 502);
-    const command = commands.find((c) => c.includes("--issue"));
+    const command = execs.find((c) => c.stdin.includes("--issue"))?.stdin ?? "";
     // The Cloudflare API error must survive...
     assert.match(res.body.error, /9109|Invalid access token/);
     assert.match(res.body.error, /Error add txt for domain:_acme-challenge\.www\.kindanddivine\.com/);
@@ -580,15 +593,14 @@ test("a failing DNS challenge reports the acme.sh/Cloudflare cause, not a trunca
 });
 
 test("the server's own acme.sh credentials can be used instead of the stored token", async () => {
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
-      if (info.command.includes("openssl x509")) stream.write("subject=CN=mail.vcocncspare.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
+      if (rec.command.includes("openssl x509")) stream.write("subject=CN=mail.vcocncspare.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
       stream.exit(0);
       stream.end();
-    },
+    }),
   });
   // No CF_Token anywhere: this is the "I renew by hand with ./acme.sh" setup.
   const { api, close, db } = await startApi({ ssh, port, fp, certEnv: {} });
@@ -605,12 +617,12 @@ test("the server's own acme.sh credentials can be used instead of the stored tok
 
     const res = await api("/machine/1/issue", { method: "POST", body: JSON.stringify({ domains: ["mail.vcocncspare.com"] }) });
     assert.equal(res.status, 200);
-    const command = commands.find((c) => c.includes("--issue"));
-    assert.match(command, /--issue --dns dns_cf/);
+    const rec = execs.find((c) => c.stdin.includes("--issue"));
+    assert.ok(rec);
+    assert.match(rec.stdin, /--issue --dns dns_cf/);
     // acme.sh must fall back to ~/.acme.sh/account.conf, so no CF_* may be passed.
-    assert.doesNotMatch(command, /CF_Token=|CF_Account_ID=|CF_Key=|CF_Email=/);
-    // ...and no empty assignment either, which would blank out its saved config.
-    assert.match(command, /then sh -c /);
+    assert.doesNotMatch(rec.stdin, /CF_Token=|CF_Account_ID=|CF_Key=|CF_Email=/);
+    assert.match(rec.command, /then sh -s;/);
     // The token/Global-Key fields stay empty while this mode is on.
     const conf2 = await api("/config");
     assert.equal(conf2.body.cfTokenMasked, "");
@@ -620,15 +632,14 @@ test("the server's own acme.sh credentials can be used instead of the stored tok
 });
 
 test("a stored Global API Key and a custom CA server are used as configured", async () => {
-  const commands = [];
+  const execs = [];
   const { ssh, port, fp } = await startSsh({
-    onExec: (accept, _reject, info) => {
-      commands.push(info.command);
-      const stream = accept();
-      if (info.command.includes("openssl x509")) stream.write("subject=CN=a.example.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
+    onExec: captureExec((rec, stream) => {
+      execs.push(rec);
+      if (rec.command.includes("openssl x509")) stream.write("subject=CN=a.example.com\nnotAfter=Jan 01 00:00:00 2030 GMT\n");
       stream.exit(0);
       stream.end();
-    },
+    }),
   });
   const { api, close } = await startApi({ ssh, port, fp, certEnv: {} });
   try {
@@ -643,12 +654,14 @@ test("a stored Global API Key and a custom CA server are used as configured", as
 
     const res = await api("/machine/1/issue", { method: "POST", body: JSON.stringify({ domains: ["a.example.com"] }) });
     assert.equal(res.status, 200);
-    const command = commands.find((c) => c.includes("--issue"));
-    assert.match(command, /CF_Key=/);
-    assert.match(command, /CF_Email=/);
-    assert.match(command, /--server/);
-    assert.match(command, /zerossl/);
-    assert.doesNotMatch(command, /CF_Token=/);
+    const rec = execs.find((c) => c.stdin.includes("--issue"));
+    assert.ok(rec);
+    assert.doesNotMatch(rec.command, /CF_Key=|CF_Email=/);
+    assert.match(rec.stdin, /export CF_Key=/);
+    assert.match(rec.stdin, /export CF_Email=/);
+    assert.match(rec.stdin, /--server/);
+    assert.match(rec.stdin, /zerossl/);
+    assert.doesNotMatch(rec.stdin, /CF_Token=/);
   } finally { close(); }
 });
 

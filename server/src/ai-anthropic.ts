@@ -24,6 +24,7 @@ import {
 import type { AIConfig } from "./ai-profiles.js";
 import { officialModel, toContext } from "./ai-official.js";
 import { WorkspaceError } from "./ssh.js";
+import { isContextOverflowError } from "./ai-context.js";
 import type { ModelDelta, ModelTurn, ModelUsage } from "./ai.js";
 
 /**
@@ -392,7 +393,8 @@ function anthropicFetch(
   disguise: boolean,
 ): typeof fetch {
   const send = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const response = await fetch(input, init);
+    // Disallow cross-host/protocol redirects that could bypass SSRF checks or leak keys.
+    const response = await fetch(input, { ...init, redirect: "error" });
     if (!response.ok || !response.body) return response;
     const type = response.headers.get("content-type") ?? "";
     if (type.includes("event-stream"))
@@ -401,9 +403,24 @@ function anthropicFetch(
         statusText: response.statusText,
         headers: response.headers,
       });
-    // Not an event stream: a finished message, a gateway error page, or SSE
-    // under the wrong content type. All three are read whole either way.
-    return new Response(repairText(await response.text(), reply), {
+    // Not an event stream: read up to 4 MiB so an unexpected oversized reply cannot OOM.
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > 4 * 1024 * 1024) {
+          void reader.cancel();
+          throw new WorkspaceError(413, "model_response_too_large");
+        }
+        chunks.push(value);
+      }
+    }
+    const raw = Buffer.concat(chunks).toString("utf8");
+    return new Response(repairText(raw, reply), {
       status: response.status,
       statusText: response.statusText,
       headers: { "content-type": "text/event-stream" },
@@ -494,8 +511,12 @@ export function anthropicFailure(
   if (message.stopReason === "aborted")
     return new WorkspaceError(499, "cancelled");
   const text = String(message.errorMessage ?? "");
-  const status = /^\s*(\d{3})\b/.exec(text)?.[1];
-  if (status) return new WorkspaceError(502, `model_http_${status}`);
+  const statusStr = /^\s*(\d{3})\b/.exec(text)?.[1];
+  const statusNum = statusStr ? Number(statusStr) : 400;
+  if (isContextOverflowError(statusNum, text)) {
+    return new WorkspaceError(413, "ai_context_overflow");
+  }
+  if (statusStr) return new WorkspaceError(502, `model_http_${statusStr}`);
   // A 200 whose body never became a Claude turn has to be reported as what it
   // was: nothing at all, or something that is not this protocol.
   if (reply) {
@@ -519,12 +540,12 @@ export function anthropicFailure(
 
 function usageOf(message: AssistantMessage): ModelUsage {
   const usage = message.usage;
-  const cached = usage.cacheRead + usage.cacheWrite;
+  // Only count `cacheRead` as cache hits (`cacheWrite` is cache creation and costs more).
   return {
-    promptTokens: usage.input + cached,
+    promptTokens: usage.input + usage.cacheRead + usage.cacheWrite,
     completionTokens: usage.output,
     totalTokens: usage.totalTokens,
-    cachedTokens: cached > 0 ? cached : null,
+    cachedTokens: usage.cacheRead > 0 ? usage.cacheRead : null,
   };
 }
 
@@ -574,7 +595,10 @@ export async function streamAnthropic(
         .trim();
     }
   }
-  const session = claudeCodeSession(config.baseUrl);
+  const sessionKey = typeof body.conversationId === "string" && body.conversationId
+    ? `${config.baseUrl}:${body.conversationId}`
+    : config.baseUrl;
+  const session = claudeCodeSession(sessionKey);
   let message: AssistantMessage | null = null;
   const events = anthropicMessagesApi().streamSimple(
     model,

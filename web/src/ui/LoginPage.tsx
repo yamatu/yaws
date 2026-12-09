@@ -4,11 +4,13 @@ import { apiFetch } from "./api";
 import {
   getToken,
   rememberedUsername,
+  rememberPersist,
   rememberUsername,
+  setRememberPersist,
   setToken,
 } from "./auth";
 import { useDocumentTitle } from "./documentTitle";
-import { loadSession, safeNext } from "./session";
+import { loadSession, safeNext, seedSession, type SessionUser } from "./session";
 
 export function LoginPage() {
   const nav = useNavigate();
@@ -16,36 +18,55 @@ export function LoginPage() {
   const cachedUser = rememberedUsername();
   const [username, setUsername] = useState(cachedUser);
   const [password, setPassword] = useState("");
-  const [remember, setRemember] = useState(true);
+  const [remember, setRemember] = useState(() => rememberPersist());
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const passwordRef = useRef<HTMLInputElement | null>(null);
-  const expired = params.get("expired") === "1";
+  const [sessionExpired, setSessionExpired] = useState(() => params.get("expired") === "1");
   const next = safeNext(params.get("next"));
-  const [restoring, setRestoring] = useState(() => Boolean(getToken()));
+  const [restoring, setRestoring] = useState<"idle" | "checking" | "offline">(() =>
+    getToken() ? "checking" : "idle",
+  );
 
   useDocumentTitle("登录");
 
   // Someone who is still signed in skips the form instead of typing the
-  // password again; a token the server rejects is dropped by `apiFetch`.
+  // password again. Only a real 401 drops back to the login form; transient
+  // network errors while waking up keep retrying instead of forcing a re-login.
+  // If localStorage has no token (e.g. cleared on reopen), quietly try the
+  // HttpOnly session cookie in the background without blocking the form.
   useEffect(() => {
-    if (!getToken()) return;
+    const hasToken = Boolean(getToken());
+    if (!hasToken && sessionExpired) return;
     let alive = true;
-    loadSession()
-      .then(() => {
-        if (alive) nav(next ?? "/app", { replace: true });
-      })
-      .catch(() => {
-        if (alive) setRestoring(false);
-      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      loadSession({ allowCookieRestore: true, silent: true })
+        .then(() => {
+          if (alive) nav(next ?? "/app", { replace: true });
+        })
+        .catch((e: any) => {
+          if (!alive) return;
+          if (e?.status === 401 || e?.message === "missing_token") {
+            if (hasToken) setSessionExpired(true);
+            setRestoring("idle");
+            return;
+          }
+          if (!hasToken) return;
+          setRestoring("offline");
+          timer = setTimeout(check, 3000);
+        });
+    };
+    check();
     return () => {
       alive = false;
+      if (timer) clearTimeout(timer);
     };
-  }, [nav, next]);
+  }, [nav, next, sessionExpired]);
 
   // A remembered username means only the password is left to type.
   useEffect(() => {
-    if (cachedUser && !restoring) passwordRef.current?.focus();
+    if (cachedUser && restoring === "idle") passwordRef.current?.focus();
   }, [cachedUser, restoring]);
 
   const canSubmit = useMemo(() => username.trim() && password.trim(), [username, password]);
@@ -55,12 +76,14 @@ export function LoginPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch<{ token: string }>("/api/auth/login", {
+      const res = await apiFetch<{ token: string; user?: SessionUser }>("/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, remember }),
       });
+      setRememberPersist(remember);
       setToken(res.token, remember);
       rememberUsername(username, remember);
+      seedSession(res.token, res.user);
       nav(next ?? "/app", { replace: true });
     } catch (e: any) {
       const message =
@@ -75,8 +98,18 @@ export function LoginPage() {
     }
   };
 
-  if (restoring) {
+  if (restoring === "checking") {
     return <div className="p-5 text-white/50">正在恢复登录状态…</div>;
+  }
+  if (restoring === "offline") {
+    return (
+      <div className="p-5 text-white/50">
+        暂时连不上服务器，正在重试恢复登录…（登录状态已保留）
+        <button className="yaws-btn ml-3" onClick={() => setRestoring("idle")}>
+          改用账号密码登录
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -86,8 +119,14 @@ export function LoginPage() {
           <div className="mb-1 text-xl font-extrabold tracking-wide">登录</div>
           <div className="mb-5 text-sm text-white/40">使用管理员账号密码登录</div>
 
-          <div className="grid gap-4">
-            {expired ? (
+          <form
+            className="grid gap-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submit();
+            }}
+          >
+            {sessionExpired ? (
               <div className="yaws-alert-error" role="status">
                 登录状态已过期，请重新登录。
               </div>
@@ -113,9 +152,6 @@ export function LoginPage() {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="请输入密码"
                 autoComplete="current-password"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void submit();
-                }}
               />
             </div>
 
@@ -124,7 +160,11 @@ export function LoginPage() {
                 type="checkbox"
                 className="h-4 w-4 accent-sky-500"
                 checked={remember}
-                onChange={(e) => setRemember(e.target.checked)}
+                onChange={(e) => {
+                  const nextVal = e.target.checked;
+                  setRemember(nextVal);
+                  setRememberPersist(nextVal);
+                }}
               />
               <span>
                 记住我
@@ -137,9 +177,9 @@ export function LoginPage() {
             {error ? <div className="yaws-alert-error">{error}</div> : null}
 
             <button
+              type="submit"
               className="yaws-btn-primary mt-1 py-2.5"
               disabled={!canSubmit || loading}
-              onClick={() => void submit()}
             >
               {loading ? "登录中..." : "登录"}
             </button>
@@ -147,7 +187,7 @@ export function LoginPage() {
             <div className="text-xs text-white/35">
               首次使用请先调用 <code className="text-white/50">/api/auth/bootstrap</code> 创建管理员账号。
             </div>
-          </div>
+          </form>
         </div>
       </div>
     </div>

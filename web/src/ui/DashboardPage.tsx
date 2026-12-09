@@ -35,6 +35,10 @@ export function DashboardPage() {
   const [latest, setLatest] = useState<Record<number, LiveMetric>>({});
   const [wsOk, setWsOk] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectDelayRef = useRef(1500);
+  const subscribedIdsRef = useRef<number[]>([]);
+  const mountedRef = useRef(true);
   const liveFlushTimerRef = useRef<number | null>(null);
   const pendingMachinesRef = useRef(new Map<number, PendingMachineUpdate>());
   const pendingMetricsRef = useRef(new Map<number, Omit<LiveMetric, "rxBps" | "txBps">>());
@@ -54,43 +58,52 @@ export function DashboardPage() {
   const [dragOverId, setDragOverId] = useState<number | null>(null);
   const [groupKey, setGroupKey] = useState<GroupKey>(() => localStorage.getItem("yaws_group") || "__all__");
 
+  function flushLiveUpdates() {
+    if (liveFlushTimerRef.current != null) {
+      window.clearTimeout(liveFlushTimerRef.current);
+      liveFlushTimerRef.current = null;
+    }
+    const machineUpdates = pendingMachinesRef.current;
+    const metricUpdates = pendingMetricsRef.current;
+    if (machineUpdates.size === 0 && metricUpdates.size === 0) return;
+    pendingMachinesRef.current = new Map();
+    pendingMetricsRef.current = new Map();
+
+    if (machineUpdates.size > 0) {
+      setMachines((prev) =>
+        prev.map((machine) => {
+          const update = machineUpdates.get(machine.id);
+          if (!update) return machine;
+          return { ...machine, ...update };
+        })
+      );
+    }
+
+    if (metricUpdates.size > 0) {
+      setLatest((prev) => {
+        const next = { ...prev };
+        for (const [machineId, metric] of metricUpdates) {
+          const previous = next[machineId];
+          const dt = previous ? (metric.at - previous.at) / 1000 : 0;
+          const rxBps = previous && dt > 0
+            ? Math.max(0, ((metric.netRxBytes ?? 0) - (previous.netRxBytes ?? 0)) / dt)
+            : 0;
+          const txBps = previous && dt > 0
+            ? Math.max(0, ((metric.netTxBytes ?? 0) - (previous.netTxBytes ?? 0)) / dt)
+            : 0;
+          next[machineId] = { ...metric, rxBps, txBps };
+        }
+        return next;
+      });
+    }
+  }
+
   function scheduleLiveFlush() {
-    if (liveFlushTimerRef.current != null) return;
+    if (document.hidden || liveFlushTimerRef.current != null) return;
     liveFlushTimerRef.current = window.setTimeout(() => {
       liveFlushTimerRef.current = null;
-      const machineUpdates = pendingMachinesRef.current;
-      const metricUpdates = pendingMetricsRef.current;
-      pendingMachinesRef.current = new Map();
-      pendingMetricsRef.current = new Map();
-
-      if (machineUpdates.size > 0) {
-        setMachines((prev) =>
-          prev.map((machine) => {
-            const update = machineUpdates.get(machine.id);
-            if (!update) return machine;
-            return { ...machine, ...update };
-          })
-        );
-      }
-
-      if (metricUpdates.size > 0) {
-        setLatest((prev) => {
-          const next = { ...prev };
-          for (const [machineId, metric] of metricUpdates) {
-            const previous = next[machineId];
-            const dt = previous ? (metric.at - previous.at) / 1000 : 0;
-            const rxBps = previous && dt > 0
-              ? Math.max(0, ((metric.netRxBytes ?? 0) - (previous.netRxBytes ?? 0)) / dt)
-              : 0;
-            const txBps = previous && dt > 0
-              ? Math.max(0, ((metric.netTxBytes ?? 0) - (previous.netTxBytes ?? 0)) / dt)
-              : 0;
-            next[machineId] = { ...metric, rxBps, txBps };
-          }
-          return next;
-        });
-      }
-    }, 200);
+      flushLiveUpdates();
+    }, 500);
   }
 
   useEffect(() => {
@@ -122,14 +135,23 @@ export function DashboardPage() {
           setViewMode("list");
         }
         const ids = res.machines.map((m) => m.id);
+        subscribedIdsRef.current = ids;
         tryConnectWs(ids);
       } catch {
         // ignore
       }
     })();
+    const onVisible = () => {
+      if (!document.hidden) flushLiveUpdates();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
+      mountedRef.current = false;
       ac.abort();
+      document.removeEventListener("visibilitychange", onVisible);
+      if (reconnectTimerRef.current != null) window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
       wsRef.current?.close();
       wsRef.current = null;
       if (liveFlushTimerRef.current != null) window.clearTimeout(liveFlushTimerRef.current);
@@ -182,12 +204,32 @@ export function DashboardPage() {
     };
   }, [draggingId]);
 
+  function scheduleWsReconnect() {
+    if (!mountedRef.current || reconnectTimerRef.current != null) return;
+    const delay = reconnectDelayRef.current;
+    reconnectDelayRef.current = Math.min(delay * 2, 15_000);
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      if (!mountedRef.current) return;
+      tryConnectWs(subscribedIdsRef.current);
+    }, delay);
+  }
+
   function tryConnectWs(machineIds: number[]) {
     try {
-      wsRef.current?.close();
+      if (reconnectTimerRef.current != null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      const prev = wsRef.current;
+      wsRef.current = null;
+      prev?.close();
       const ws = connectUiWs({
         onEvent: (ev) => {
-          if (ev.type === "hello") setWsOk(true);
+          if (ev.type === "hello") {
+            reconnectDelayRef.current = 1500;
+            setWsOk(true);
+          }
           if (ev.type === "machine_status") {
             const previous = pendingMachinesRef.current.get(ev.machineId);
             pendingMachinesRef.current.set(ev.machineId, {
@@ -229,13 +271,18 @@ export function DashboardPage() {
             scheduleLiveFlush();
           }
         },
-        onClose: () => setWsOk(false),
+        onClose: () => {
+          if (wsRef.current !== ws) return;
+          setWsOk(false);
+          scheduleWsReconnect();
+        },
         onError: () => setWsOk(false),
       });
       wsRef.current = ws;
       ws.onopen = () => ws.send(JSON.stringify({ type: "subscribe", machineIds }));
     } catch {
       setWsOk(false);
+      scheduleWsReconnect();
     }
   }
 

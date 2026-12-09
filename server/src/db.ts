@@ -17,7 +17,10 @@ export function openDb(databasePath: string): Db {
   // 1 s agent metric stream hit the same B-tree pages constantly.
   db.pragma("cache_size = -16000");
   db.pragma("foreign_keys = ON");
-  db.pragma("wal_autocheckpoint = 2000");
+  // Bound WAL growth so heavy reads/backups/prunes cannot leave a multi-GB
+  // -wal file pinned on disk permanently.
+  db.pragma("wal_autocheckpoint = 1000");
+  db.pragma("journal_size_limit = 67108864");
   migrate(db);
   return db;
 }
@@ -147,6 +150,36 @@ function migrate(db: Db) {
     CREATE INDEX IF NOT EXISTS idx_metrics_machine_at ON metrics(machine_id, at DESC);
     CREATE INDEX IF NOT EXISTS idx_metrics_at ON metrics(at ASC);
 
+    -- Latest single metric snapshot per machine (32-row hot lookup instead of
+    -- probing a multi-million-row metrics B-tree on every dashboard load).
+    CREATE TABLE IF NOT EXISTS machine_latest_metrics (
+      machine_id INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      cpu_usage REAL NOT NULL,
+      mem_used INTEGER NOT NULL,
+      mem_total INTEGER NOT NULL,
+      disk_used INTEGER NOT NULL,
+      disk_total INTEGER NOT NULL,
+      net_rx_bytes INTEGER NOT NULL DEFAULT 0,
+      net_tx_bytes INTEGER NOT NULL DEFAULT 0,
+      tcp_conn INTEGER NOT NULL DEFAULT 0,
+      udp_conn INTEGER NOT NULL DEFAULT 0,
+      load_1 REAL NOT NULL DEFAULT 0,
+      load_5 REAL NOT NULL DEFAULT 0,
+      load_15 REAL NOT NULL DEFAULT 0,
+      FOREIGN KEY(machine_id) REFERENCES machines(id) ON DELETE CASCADE
+    );
+
+    -- Compact 5-minute uptime rollup table (retains 30d SLA in < 8 MiB even
+    -- after high-frequency raw metrics are pruned).
+    CREATE TABLE IF NOT EXISTS uptime_buckets_5m (
+      machine_id INTEGER NOT NULL,
+      bucket_at INTEGER NOT NULL,
+      last_at INTEGER NOT NULL,
+      PRIMARY KEY(machine_id, bucket_at)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_uptime_buckets_5m_at ON uptime_buckets_5m(bucket_at);
+
     CREATE TABLE IF NOT EXISTS traffic_monthly (
       machine_id INTEGER NOT NULL,
       month TEXT NOT NULL,
@@ -269,6 +302,12 @@ function migrate(db: Db) {
     { name: "billing_anchor_day", sql: "ALTER TABLE machines ADD COLUMN billing_anchor_day INTEGER NOT NULL DEFAULT 0" },
     { name: "auto_renew", sql: "ALTER TABLE machines ADD COLUMN auto_renew INTEGER NOT NULL DEFAULT 0" },
     { name: "deleted_at", sql: "ALTER TABLE machines ADD COLUMN deleted_at INTEGER" },
+    // Internal / bastion-only SSH hosts can opt out of the public status page.
+    { name: "hide_from_public", sql: "ALTER TABLE machines ADD COLUMN hide_from_public INTEGER NOT NULL DEFAULT 0" },
+  ]);
+
+  ensureColumns(db, "ssh_sessions", [
+    { name: "via_chain", sql: "ALTER TABLE ssh_sessions ADD COLUMN via_chain TEXT NOT NULL DEFAULT '[]'" },
   ]);
 
   db.exec("CREATE INDEX IF NOT EXISTS idx_machines_deleted_sort ON machines(deleted_at, sort_order, id)");
@@ -304,6 +343,8 @@ function migrate(db: Db) {
     CREATE INDEX IF NOT EXISTS idx_ping_at ON ping_samples(at);
     CREATE TABLE IF NOT EXISTS ssh_shortcuts (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id INTEGER NOT NULL
       REFERENCES machines(id) ON DELETE CASCADE, name TEXT NOT NULL, command TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS bastion_shortcuts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+      command TEXT NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS workspace_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id INTEGER NOT NULL,
       operator_id INTEGER NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_workspace_audit_machine ON workspace_audit(machine_id, at DESC);
@@ -337,6 +378,8 @@ function migrate(db: Db) {
   // The picker shows which model produced a conversation.
   ensureColumns(db, "ai_conversations", [
     { name: "model", sql: "ALTER TABLE ai_conversations ADD COLUMN model TEXT NOT NULL DEFAULT ''" },
+    { name: "summary", sql: "ALTER TABLE ai_conversations ADD COLUMN summary TEXT NOT NULL DEFAULT ''" },
+    { name: "summary_up_to_run_id", sql: "ALTER TABLE ai_conversations ADD COLUMN summary_up_to_run_id TEXT NOT NULL DEFAULT ''" },
   ]);
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_ai_runs_conversation ON ai_runs(conversation_id, created_at)",
@@ -373,6 +416,91 @@ function migrate(db: Db) {
     { name: "load_5", sql: "ALTER TABLE metrics ADD COLUMN load_5 REAL NOT NULL DEFAULT 0" },
     { name: "load_15", sql: "ALTER TABLE metrics ADD COLUMN load_15 REAL NOT NULL DEFAULT 0" },
   ]);
+
+  // Drop redundant index left over from reverted commit f3b39be (SQLite rowid
+  // indexes on (machine_id, at DESC) already store id as the trailing key).
+  db.exec("DROP INDEX IF EXISTS idx_metrics_machine_at_id");
+
+  // Keep machine_latest_metrics and uptime_buckets_5m automatically in sync
+  // for every metrics insert (live agent ingestion, tests, or imports).
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_metrics_after_insert
+    AFTER INSERT ON metrics
+    BEGIN
+      INSERT INTO machine_latest_metrics (
+        machine_id, at, cpu_usage, mem_used, mem_total, disk_used, disk_total,
+        net_rx_bytes, net_tx_bytes, tcp_conn, udp_conn, load_1, load_5, load_15
+      ) VALUES (
+        NEW.machine_id, NEW.at, NEW.cpu_usage, NEW.mem_used, NEW.mem_total, NEW.disk_used, NEW.disk_total,
+        NEW.net_rx_bytes, NEW.net_tx_bytes, NEW.tcp_conn, NEW.udp_conn, NEW.load_1, NEW.load_5, NEW.load_15
+      )
+      ON CONFLICT(machine_id) DO UPDATE SET
+        at = excluded.at,
+        cpu_usage = excluded.cpu_usage,
+        mem_used = excluded.mem_used,
+        mem_total = excluded.mem_total,
+        disk_used = excluded.disk_used,
+        disk_total = excluded.disk_total,
+        net_rx_bytes = excluded.net_rx_bytes,
+        net_tx_bytes = excluded.net_tx_bytes,
+        tcp_conn = excluded.tcp_conn,
+        udp_conn = excluded.udp_conn,
+        load_1 = excluded.load_1,
+        load_5 = excluded.load_5,
+        load_15 = excluded.load_15
+      WHERE excluded.at >= machine_latest_metrics.at;
+
+      INSERT INTO uptime_buckets_5m (machine_id, bucket_at, last_at)
+      VALUES (NEW.machine_id, (NEW.at / 300000) * 300000, NEW.at)
+      ON CONFLICT(machine_id, bucket_at) DO UPDATE SET
+        last_at = excluded.last_at
+      WHERE excluded.last_at > uptime_buckets_5m.last_at;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_metrics_after_delete
+    AFTER DELETE ON metrics
+    BEGIN
+      DELETE FROM machine_latest_metrics
+      WHERE machine_id = OLD.machine_id AND at = OLD.at;
+    END;
+  `);
+
+  // Best-effort backfill of machine_latest_metrics for active machines missing a row.
+  try {
+    const missing = db
+      .prepare(
+        `SELECT m.id FROM machines m
+         LEFT JOIN machine_latest_metrics l ON l.machine_id = m.id
+         WHERE m.deleted_at IS NULL AND l.machine_id IS NULL`
+      )
+      .all() as Array<{ id: number }>;
+    if (missing.length > 0) {
+      const fetchLatest = db.prepare(
+        `SELECT machine_id, at, cpu_usage, mem_used, mem_total, disk_used, disk_total,
+                net_rx_bytes, net_tx_bytes, tcp_conn, udp_conn, load_1, load_5, load_15
+         FROM metrics WHERE machine_id = ? ORDER BY at DESC LIMIT 1`
+      );
+      const upsertLatest = db.prepare(
+        `INSERT OR REPLACE INTO machine_latest_metrics (
+           machine_id, at, cpu_usage, mem_used, mem_total, disk_used, disk_total,
+           net_rx_bytes, net_tx_bytes, tcp_conn, udp_conn, load_1, load_5, load_15
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      db.transaction(() => {
+        for (const { id } of missing) {
+          const row = fetchLatest.get(id) as any;
+          if (!row) continue;
+          upsertLatest.run(
+            row.machine_id, row.at, row.cpu_usage, row.mem_used, row.mem_total,
+            row.disk_used, row.disk_total, row.net_rx_bytes, row.net_tx_bytes,
+            row.tcp_conn, row.udp_conn, row.load_1, row.load_5, row.load_15,
+          );
+        }
+      })();
+    }
+  } catch {
+    // ignore
+  }
 
   // Best-effort backfill for existing rows
   try {

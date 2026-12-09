@@ -9,8 +9,8 @@ import os from "node:os";
 import zlib from "node:zlib";
 import Database from "better-sqlite3";
 import { loadEnv, parseTrustProxy } from "./env.js";
-import { openDb } from "./db.js";
-import { authMiddleware } from "./http.js";
+import { memo, openDb } from "./db.js";
+import { authMiddleware, clearSessionCookie, currentUser, readCookie, SESSION_COOKIE, setSessionCookie } from "./http.js";
 import { hashAgentKey, hashPassword, needsRenewal, signToken, verifyPassword } from "./auth.js";
 import { attachWebSockets } from "./ws.js";
 import { z } from "zod";
@@ -26,7 +26,7 @@ import { agentBinaryHandler } from "./agent-release.js";
 import { agentInstallRouter } from "./agent-install.js";
 import { billingMonthBoundsUtc } from "./billing.js";
 import { ttlKeyedStore, ttlStore } from "./cache.js";
-import { computeUptimeBuckets } from "./uptime.js";
+import { computeUptimeBuckets, normalizeUptimeOptions } from "./uptime.js";
 
 const env = loadEnv();
 const db = openDb(env.DATABASE_PATH);
@@ -55,6 +55,10 @@ app.use((req, res, next) => {
   res.setHeader("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
   // The SPA only ever loads same-origin assets; inline styles are needed because the UI
   // sets element styles dynamically. Keep this list in sync with the dashboard features.
+  const reqHost = String(req.get("host") ?? "").trim();
+  const wsSelf = /^[A-Za-z0-9._:\[\]-]+$/.test(reqHost)
+    ? ` ${req.secure ? "wss" : "ws"}://${reqHost}`
+    : "";
   res.setHeader(
     "content-security-policy",
     [
@@ -67,18 +71,55 @@ app.use((req, res, next) => {
       "style-src 'self' 'unsafe-inline'",
       "script-src 'self'",
       "font-src 'self' data:",
-      "connect-src 'self' ws: wss:",
+      `connect-src 'self'${wsSelf}${corsOrigin ? ` ${corsOrigin}` : ""}`,
       "worker-src 'self' blob:",
       "manifest-src 'self'",
     ].join("; ")
   );
-  // Only advertise HSTS when TLS terminated in front of the app.
-  if (String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase() === "https")
+  // Only advertise HSTS when Express considers the request HTTPS (respects TRUST_PROXY).
+  if (req.secure)
     res.setHeader("strict-transport-security", "max-age=15552000; includeSubDomains");
   next();
 });
 
+// Lightweight gzip response compression for JSON and static text assets (>1 KB)
+// so large API payloads & bundles stay snappy even without proxy gzip.
+app.use((req, res, next) => {
+  const accept = String(req.headers["accept-encoding"] ?? "");
+  if (!/\bgzip\b/i.test(accept)) return next();
+  if (
+    req.path.includes("/stream") ||
+    req.path.endsWith("/chat") ||
+    req.path.endsWith("/download") ||
+    req.path.endsWith("/backup") ||
+    req.path.includes("/install-agent") ||
+    req.path.startsWith("/api/agent/binary/")
+  ) {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    const raw = JSON.stringify(body);
+    if (raw.length < 1024 || res.headersSent) return origJson(body);
+    zlib.gzip(Buffer.from(raw, "utf8"), { level: 5 }, (err, compressed) => {
+      if (res.headersSent) return;
+      if (err) {
+        origJson(body);
+        return;
+      }
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.setHeader("content-encoding", "gzip");
+      res.setHeader("vary", "Accept-Encoding");
+      res.setHeader("content-length", String(compressed.length));
+      res.end(compressed);
+    });
+    return res;
+  }) as typeof res.json;
+  next();
+});
+
 let isRestoring = false;
+let restoreUploadInFlight = false;
 const loginFailures = new Map<string, { count: number; windowStartedAt: number }>();
 
 // Password verification is CPU bound (bcrypt cost 12). Requests wait for a free slot in
@@ -129,7 +170,7 @@ function releasePasswordSlot() {
   if (passwordChecks > 0) passwordChecks -= 1;
 }
 
-app.use(["/api/auth/login", "/api/auth/bootstrap"], (_req, res, next) => {
+app.use(["/api/auth/login", "/api/auth/bootstrap", "/api/me/credentials"], (_req, res, next) => {
   void acquirePasswordSlot().then((granted) => {
     if (!granted) return res.status(429).json({ error: "too_many_attempts" });
     let released = false;
@@ -217,33 +258,72 @@ function rotateStoredSecrets(previousSecret: string, currentSecret: string) {
       );
     }
 
-    const telegram = db.prepare("SELECT value FROM settings WHERE key = 'telegram_token_enc'").get() as
-      | { value: string }
-      | undefined;
-    if (telegram?.value) {
-      const token = rotateValue(telegram.value);
-      if (token.rotated) {
-        db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'telegram_token_enc'").run(
-          token.payload,
-          Date.now()
-        );
+    const encryptedSettingKeys = [
+      "telegram_token_enc",
+      "ai_config_enc",
+      "ai_profiles_enc",
+      "mcp_servers_enc",
+      "extensions_enc",
+      "cert_cf_token_enc",
+      "cert_cf_key_enc",
+    ];
+    const updateSetting = db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?");
+    for (const key of encryptedSettingKeys) {
+      const row = db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
+      if (!row?.value) continue;
+      const rotated = rotateValue(row.value);
+      if (rotated.rotated) updateSetting.run(rotated.payload, Date.now(), key);
+    }
+    const prefixedSettings = db
+      .prepare(
+        "SELECT key, value FROM settings WHERE key LIKE 'telegram_ai_session_%' OR key LIKE 'ai_official_auth_%'",
+      )
+      .all() as Array<{ key: string; value: string }>;
+    for (const row of prefixedSettings) {
+      const rotated = rotateValue(row.value);
+      if (rotated.rotated) updateSetting.run(rotated.payload, Date.now(), row.key);
+    }
+    const updateRun = db.prepare(
+      "UPDATE ai_runs SET prompt=?, result=?, trace=?, usage=?, steers=? WHERE id=?",
+    );
+    for (const run of db
+      .prepare("SELECT id, prompt, result, trace, usage, steers FROM ai_runs")
+      .all() as Array<{ id: string; prompt: string; result: string; trace: string; usage: string; steers: string }>) {
+      const p = rotateValue(run.prompt);
+      const r = rotateValue(run.result);
+      const tr = rotateValue(run.trace);
+      const u = rotateValue(run.usage);
+      const st = rotateValue(run.steers);
+      if (p.rotated || r.rotated || tr.rotated || u.rotated || st.rotated) {
+        updateRun.run(p.payload, r.payload, tr.payload, u.payload, st.payload, run.id);
       }
     }
-    const telegramSessions = db.prepare("SELECT key,value FROM settings WHERE key LIKE 'telegram_ai_session_%'").all() as Array<{ key: string; value: string }>;
-    for (const session of telegramSessions) {
-      const rotated = rotateValue(session.value);
-      if (rotated.rotated) db.prepare("UPDATE settings SET value=?,updated_at=? WHERE key=?").run(rotated.payload, Date.now(), session.key);
+    const updateProposal = db.prepare(
+      "UPDATE ai_proposals SET before_text=?, after_text=?, result=? WHERE id=?",
+    );
+    for (const proposal of db
+      .prepare("SELECT id, before_text, after_text, result FROM ai_proposals")
+      .all() as Array<{ id: string; before_text: string; after_text: string; result: string }>) {
+      const b = rotateValue(proposal.before_text);
+      const a = rotateValue(proposal.after_text);
+      const resField = rotateValue(proposal.result);
+      if (b.rotated || a.rotated || resField.rotated) {
+        updateProposal.run(b.payload, a.payload, resField.payload, proposal.id);
+      }
     }
-    const ai = db.prepare("SELECT value FROM settings WHERE key = 'ai_config_enc'").get() as { value: string } | undefined;
-    if (ai?.value) {
-      const config = rotateValue(ai.value);
-      if (config.rotated) db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'ai_config_enc'").run(config.payload, Date.now());
+    const updateConv = db.prepare("UPDATE ai_conversations SET summary=? WHERE id=?");
+    for (const conv of db
+      .prepare("SELECT id, summary FROM ai_conversations WHERE summary != ''")
+      .all() as Array<{ id: string; summary: string }>) {
+      const s = rotateValue(conv.summary);
+      if (s.rotated) updateConv.run(s.payload, conv.id);
     }
-    for (const run of db.prepare("SELECT id,prompt,result FROM ai_runs").all() as Array<{id:string;prompt:string;result:string}>) {
-      db.prepare("UPDATE ai_runs SET prompt=?,result=? WHERE id=?").run(rotateValue(run.prompt).payload, rotateValue(run.result).payload, run.id);
-    }
-    for (const proposal of db.prepare("SELECT id,before_text,after_text FROM ai_proposals").all() as Array<{id:string;before_text:string;after_text:string}>) {
-      db.prepare("UPDATE ai_proposals SET before_text=?,after_text=? WHERE id=?").run(rotateValue(proposal.before_text).payload, rotateValue(proposal.after_text).payload, proposal.id);
+    const updateImage = db.prepare("UPDATE ai_images SET data=? WHERE id=?");
+    for (const img of db
+      .prepare("SELECT id, data FROM ai_images")
+      .all() as Array<{ id: string; data: string }>) {
+      const d = rotateValue(img.data);
+      if (d.rotated) updateImage.run(d.payload, img.id);
     }
   });
 
@@ -312,7 +392,7 @@ async function cleanupDeletedMachines() {
      WHERE id IN (
        SELECT id FROM metrics
        WHERE machine_id = ?
-       ORDER BY id ASC
+       ORDER BY at ASC
        LIMIT ?
      )`
   );
@@ -354,7 +434,6 @@ if (corsOrigin) {
 app.use((req, res, next) => {
   if (!isRestoring) return next();
   if (req.path === "/health") return next();
-  if (req.path === "/api/admin/restore") return next();
   return res.status(503).json({ error: "restarting" });
 });
 
@@ -364,9 +443,22 @@ app.get("/health", (_req, res) => res.json({ ok: true }));
 // and the target host needs it before it has any credential of its own.
 app.get("/api/agent/binary/:asset", agentBinaryHandler(env));
 
+const ALLOWED_BACKUP_TRIGGERS = new Set([
+  "trg_metrics_after_insert",
+  "trg_metrics_after_delete",
+]);
+
 function validateBackupDb(filePath: string) {
   const tmp = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
+    const check = tmp.pragma("quick_check(1)", { simple: true });
+    if (check !== "ok") throw new Error("bad_db");
+    const triggers = tmp
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+      .all() as Array<{ name: string }>;
+    for (const tr of triggers) {
+      if (!ALLOWED_BACKUP_TRIGGERS.has(tr.name)) throw new Error("bad_db");
+    }
     const tables = new Set(
       tmp
         .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -401,41 +493,48 @@ function monthKeyUtc(at: number) {
 // This payload only changes when a metric arrives, so a one second cache removes the
 // incentive to hammer an endpoint that needs no credentials at all.
 const publicSummary = ttlStore<{ machines: unknown[] }>(1000);
+const publicMachineCache = ttlKeyedStore<number, unknown>(2000, 128);
+const adminUptimeCache = ttlKeyedStore<string, ReturnType<typeof computeUptimeBuckets>>(30_000, 128);
+const publicDashboardEnabled = !["0", "false", "off", "no"].includes(env.PUBLIC_DASHBOARD_ENABLED.trim().toLowerCase());
+
+function invalidateSummaryCaches() {
+  publicSummary.clear();
+  publicMachineCache.clear();
+}
 
 app.get("/api/public/summary", (_req, res) => {
+  if (!publicDashboardEnabled) return res.status(404).json({ error: "public_dashboard_disabled" });
+  wsHub.flushMetrics();
   const cached = publicSummary.get();
   if (cached) return res.json(cached);
   const now = Date.now();
-  const rows = db
-    .prepare(
-      `SELECT
-         m.id, m.name, m.online, m.last_seen_at as lastSeenAt,
-         m.group_name as groupName,
-         m.expires_at as expiresAt,
-         m.billing_cycle as billingCycle,
-         m.billing_anchor_day as anchorDay,
-         m.auto_renew as autoRenew,
-         tc.period_key as periodKey,
-         tc.start_at as periodStartAt,
-         tc.end_at as periodEndAt,
-         tc.rx_bytes as periodRxBytes,
-         tc.tx_bytes as periodTxBytes,
-         x.at as metricAt,
-         x.cpu_usage as cpuUsage,
-         x.mem_used as memUsed, x.mem_total as memTotal,
-          x.disk_used as diskUsed, x.disk_total as diskTotal,
-          x.net_rx_bytes as netRxBytes, x.net_tx_bytes as netTxBytes,
-          x.tcp_conn as tcpConn, x.udp_conn as udpConn,
-          x.load_1 as load1, x.load_5 as load5, x.load_15 as load15
-        FROM machines m
-       LEFT JOIN traffic_cycles tc ON tc.machine_id = m.id AND tc.start_at <= ? AND tc.end_at > ?
-       LEFT JOIN metrics x ON x.id = (
-         SELECT id FROM metrics WHERE machine_id = m.id ORDER BY at DESC LIMIT 1
-       )
-       WHERE m.deleted_at IS NULL
-       ORDER BY m.sort_order ASC, m.id ASC`
-    )
-    .all(now, now);
+  const rows = memo(
+    db,
+    `SELECT
+       m.id, m.name, m.online, m.last_seen_at as lastSeenAt,
+       m.group_name as groupName,
+       m.expires_at as expiresAt,
+       m.billing_cycle as billingCycle,
+       m.billing_anchor_day as anchorDay,
+       m.auto_renew as autoRenew,
+       tc.period_key as periodKey,
+       tc.start_at as periodStartAt,
+       tc.end_at as periodEndAt,
+       tc.rx_bytes as periodRxBytes,
+       tc.tx_bytes as periodTxBytes,
+       x.at as metricAt,
+       x.cpu_usage as cpuUsage,
+       x.mem_used as memUsed, x.mem_total as memTotal,
+       x.disk_used as diskUsed, x.disk_total as diskTotal,
+       x.net_rx_bytes as netRxBytes, x.net_tx_bytes as netTxBytes,
+       x.tcp_conn as tcpConn, x.udp_conn as udpConn,
+       x.load_1 as load1, x.load_5 as load5, x.load_15 as load15
+     FROM machines m
+     LEFT JOIN traffic_cycles tc ON tc.machine_id = m.id AND tc.start_at <= ? AND tc.end_at > ?
+     LEFT JOIN machine_latest_metrics x ON x.machine_id = m.id
+     WHERE m.deleted_at IS NULL AND COALESCE(m.hide_from_public, 0) = 0
+     ORDER BY m.sort_order ASC, m.id ASC`
+  ).all(now, now);
 
   const payload = {
     machines: rows.map((r: any) => ({
@@ -484,48 +583,50 @@ app.get("/api/public/summary", (_req, res) => {
 });
 
 app.get("/api/public/machines/:id", (req, res) => {
+  if (!publicDashboardEnabled) return res.status(404).json({ error: "public_dashboard_disabled" });
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "bad_id" });
+  wsHub.flushMetrics();
+  const cached = publicMachineCache.get(id);
+  if (cached) return res.json(cached);
   const now = Date.now();
 
-  const m = db
-    .prepare(
-      `SELECT
-        id, name,
-        group_name as groupName,
-        billing_anchor_day as anchorDay,
-        tc.period_key as periodKey,
-        tc.start_at as periodStartAt,
-        tc.end_at as periodEndAt,
-        tc.rx_bytes as periodRxBytes,
-        tc.tx_bytes as periodTxBytes,
-        expires_at as expiresAt,
-        billing_cycle as billingCycle,
-        auto_renew as autoRenew,
-        last_seen_at as lastSeenAt,
-        online
-      FROM machines
-      LEFT JOIN traffic_cycles tc ON tc.machine_id = machines.id AND tc.start_at <= ? AND tc.end_at > ?
-      WHERE machines.id = ? AND machines.deleted_at IS NULL`
-    )
-    .get(now, now, id) as any | undefined;
+  const m = memo(
+    db,
+    `SELECT
+      machines.id, machines.name,
+      machines.group_name as groupName,
+      machines.billing_anchor_day as anchorDay,
+      tc.period_key as periodKey,
+      tc.start_at as periodStartAt,
+      tc.end_at as periodEndAt,
+      tc.rx_bytes as periodRxBytes,
+      tc.tx_bytes as periodTxBytes,
+      machines.expires_at as expiresAt,
+      machines.billing_cycle as billingCycle,
+      machines.auto_renew as autoRenew,
+      machines.last_seen_at as lastSeenAt,
+      machines.online
+    FROM machines
+    LEFT JOIN traffic_cycles tc ON tc.machine_id = machines.id AND tc.start_at <= ? AND tc.end_at > ?
+    WHERE machines.id = ? AND machines.deleted_at IS NULL AND COALESCE(machines.hide_from_public, 0) = 0`
+  ).get(now, now, id) as any | undefined;
   if (!m) return res.status(404).json({ error: "not_found" });
 
-  const metrics = db
-    .prepare(
-      `SELECT
-         at,
-         cpu_usage as cpuUsage,
-         mem_used as memUsed, mem_total as memTotal,
-         disk_used as diskUsed, disk_total as diskTotal,
-         net_rx_bytes as netRxBytes, net_tx_bytes as netTxBytes,
-         tcp_conn as tcpConn, udp_conn as udpConn,
-         load_1 as load1, load_5 as load5, load_15 as load15
-       FROM metrics WHERE machine_id = ? ORDER BY at DESC LIMIT 2`
-    )
-    .all(id) as any[];
+  const metrics = memo(
+    db,
+    `SELECT
+       at,
+       cpu_usage as cpuUsage,
+       mem_used as memUsed, mem_total as memTotal,
+       disk_used as diskUsed, disk_total as diskTotal,
+       net_rx_bytes as netRxBytes, net_tx_bytes as netTxBytes,
+       tcp_conn as tcpConn, udp_conn as udpConn,
+       load_1 as load1, load_5 as load5, load_15 as load15
+     FROM metrics WHERE machine_id = ? ORDER BY at DESC LIMIT 2`
+  ).all(id) as any[];
 
-  res.json({
+  const payload = {
     machine: (() => {
       const { anchorDay, periodKey, periodStartAt, periodEndAt, periodRxBytes, periodTxBytes, ...rest } = m;
       const b = billingMonthBoundsUtc(now, anchorDay ?? 1);
@@ -539,36 +640,38 @@ app.get("/api/public/machines/:id", (req, res) => {
       };
     })(),
     metrics: metrics.reverse(),
-  });
+  };
+  publicMachineCache.set(id, payload);
+  res.json(payload);
 });
 
-// Bucketing is now cheap, but a hostile client can still vary hours/bucketMin freely; keep the
-// number of distinct computed windows bounded and reuse each one for a couple of seconds.
-const publicUptime = ttlKeyedStore<string, ReturnType<typeof computeUptimeBuckets>>(2000, 128);
+// Reuse normalized uptime buckets for 30s (5-minute buckets barely change faster)
+// and normalize query floats before keying so cache-busting decimals cannot bypass it.
+const publicUptime = ttlKeyedStore<string, ReturnType<typeof computeUptimeBuckets>>(30_000, 128);
 
 app.get("/api/public/machines/:id/uptime", (req, res) => {
+  if (!publicDashboardEnabled) return res.status(404).json({ error: "public_dashboard_disabled" });
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "bad_id" });
 
-  const row = db.prepare("SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL").get(id) as
-    | { id: number }
-    | undefined;
+  const row = memo(
+    db,
+    "SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL AND COALESCE(hide_from_public, 0) = 0",
+  ).get(id) as { id: number } | undefined;
   if (!row) return res.status(404).json({ error: "not_found" });
 
-  const hours = Number((req.query as any).hours ?? 24);
-  const bucketMin = Number((req.query as any).bucketMin ?? 5);
-  const offlineAfterMin = Number(getSetting("telegram_offline_after_min") ?? "5");
+  const norm = normalizeUptimeOptions({
+    hours: Number((req.query as any).hours ?? 24),
+    bucketMin: Number((req.query as any).bucketMin ?? 5),
+    offlineAfterMin: Number(getSetting("telegram_offline_after_min") ?? "5"),
+  });
 
-  const key = `${id}:${hours}:${bucketMin}:${offlineAfterMin}`;
+  const key = `${id}:${norm.hours}:${norm.bucketMin}:${norm.offlineAfterMin}`;
   const cached = publicUptime.get(key);
   if (cached) return res.json(cached);
 
-  const payload = computeUptimeBuckets(db, {
-    machineId: id,
-    hours,
-    bucketMin,
-    offlineAfterMin: Number.isFinite(offlineAfterMin) ? offlineAfterMin : 5,
-  });
+  wsHub.flushMetrics();
+  const payload = computeUptimeBuckets(db, { machineId: id, ...norm });
   publicUptime.set(key, payload);
   res.json(payload);
 });
@@ -609,7 +712,11 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const username = body.data.username.trim();
   const attemptKey = loginAttemptKey(req);
   const now = Date.now();
-  const retryAfterMs = loginRetryAfterMs(attemptKey, now);
+  const userAttemptKey = `user:${username.toLowerCase()}`;
+  const retryAfterMs = Math.max(
+    loginRetryAfterMs(attemptKey, now),
+    loginRetryAfterMs(userAttemptKey, now),
+  );
   if (retryAfterMs > 0) {
     res.setHeader("retry-after", String(Math.ceil(retryAfterMs / 1000)));
     return res.status(429).json({ error: "too_many_attempts" });
@@ -622,13 +729,42 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const ok = await verifyPassword(body.data.password, row?.password_hash ?? DUMMY_PASSWORD_HASH);
   if (!row || !ok) {
     recordLoginFailure(attemptKey, now);
+    recordLoginFailure(userAttemptKey, now);
     return res.status(401).json({ error: "invalid_credentials" });
   }
 
   loginFailures.delete(attemptKey);
-  const token = signToken({ id: row.id, username: row.username, role: row.role, version: row.version }, env.JWT_SECRET);
-  return res.json({ token });
+  loginFailures.delete(userAttemptKey);
+  const persist = body.data.remember !== false;
+  const token = signToken(
+    { id: row.id, username: row.username, role: row.role, version: row.version, persist },
+    env.JWT_SECRET,
+  );
+  setSessionCookie(res, req, token, persist);
+  return res.json({
+    token,
+    user: { id: row.id, username: row.username, role: row.role },
+    persist,
+  });
 }));
+
+app.post("/api/auth/logout", (req, res) => {
+  const allDevices = Boolean((req.body as { allDevices?: unknown } | undefined)?.allDevices);
+  const authHeader = req.header("authorization") ?? "";
+  const m = authHeader.match(/^Bearer (.+)$/);
+  const token = m?.[1] ?? readCookie(req, SESSION_COOKIE);
+  if (allDevices && token) {
+    try {
+      const user = currentUser(db, token, env.JWT_SECRET);
+      db.prepare("UPDATE users SET auth_version = auth_version + 1 WHERE id = ?").run(user.id);
+      wsHub.closeUser(user.id);
+    } catch {
+      // Token already invalid; still clear cookie below.
+    }
+  }
+  clearSessionCookie(res, req);
+  return res.json({ ok: true });
+});
 
 const requireAuth = authMiddleware(env.JWT_SECRET, db);
 function requireAdmin(req: Request, res: express.Response, next: express.NextFunction) {
@@ -654,15 +790,19 @@ const telegramAi = new TelegramAi({
   secret: agentKeySecret,
   token: () => loadTelegramConfig().token,
   ready: () => !isRestoring,
-  request: async (user, routePath, body) => {
+  request: async (user, routePath, body, signal) => {
     const address = server.address();
     if (!address || typeof address === "string") throw new WorkspaceError(503, "server_not_ready");
+    const timeout = AbortSignal.timeout(3 * 60 * 60_000 + 60_000);
     return fetch(`http://127.0.0.1:${address.port}/api/ai${routePath}`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${signToken(user, env.JWT_SECRET)}` },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${signToken(user, env.JWT_SECRET, 60)}`,
+      },
       body: JSON.stringify(body),
       redirect: "error",
-      signal: AbortSignal.timeout(3 * 60 * 60_000 + 60_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   },
   stream: (config, body, signal, onDelta) => config.officialProvider
@@ -680,25 +820,50 @@ app.use("/api/certificates", requireAuth, requireAdmin, certificateRouter(db, ag
   CERT_USE_SERVER_CREDS: process.env.CERT_USE_SERVER_CREDS,
 }));
 
-app.get("/api/me", requireAuth, (req, res) => {
-  const tokenUser = (req as any).user as { id: number; exp?: number };
-  const row = db
-    .prepare("SELECT id, username, role, auth_version as version FROM users WHERE id = ?")
-    .get(tokenUser.id) as
-    | { id: number; username: string; role: string; version: number }
-    | undefined;
-  if (!row) return res.status(401).json({ error: "unauthorized" });
-  const user = { id: row.id, username: row.username, role: row.role };
+app.get("/api/me", (req, res) => {
+  const authHeader = req.header("authorization") ?? "";
+  const bearerMatch = authHeader.match(/^Bearer (.+)$/);
+  const cookieToken = readCookie(req, SESSION_COOKIE);
+  const rawToken = bearerMatch?.[1] ?? cookieToken;
+  const viaCookie = !bearerMatch && Boolean(cookieToken);
+  if (!rawToken) return res.status(401).json({ error: "missing_token" });
+
+  let verified;
+  try {
+    verified = currentUser(db, rawToken, env.JWT_SECRET);
+  } catch {
+    if (cookieToken) clearSessionCookie(res, req);
+    return res.status(401).json({ error: "invalid_token" });
+  }
+
+  const user = { id: verified.id, username: verified.username, role: verified.role };
+  const persist = verified.persist !== false;
   // A login that is still in use slides its expiry forward instead of expiring
   // while the operator is in the middle of something.
-  const renew = needsRenewal(tokenUser.exp)
-    ? signToken({ ...user, version: row.version }, env.JWT_SECRET)
+  const renew = needsRenewal(verified.exp)
+    ? signToken({ ...user, version: verified.version ?? 0, persist }, env.JWT_SECRET)
     : null;
-  return res.json(renew ? { user, token: renew } : { user });
+  const activeToken = renew ?? rawToken;
+
+  if (renew) {
+    setSessionCookie(res, req, renew, persist);
+  } else if (!cookieToken) {
+    // Backfill the HttpOnly cookie for already-signed-in browsers so reopening
+    // the browser restores the session even if localStorage is evicted.
+    const remainingSec = typeof verified.exp === "number"
+      ? Math.max(60, Math.floor(verified.exp - Date.now() / 1000))
+      : undefined;
+    setSessionCookie(res, req, rawToken, persist, remainingSec);
+  }
+
+  if (renew || viaCookie) {
+    return res.json({ user, token: activeToken, persist });
+  }
+  return res.json({ user, persist });
 });
 
 function getSetting(key: string) {
-  const row = db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
+  const row = memo(db, "SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
   return row?.value ?? null;
 }
 
@@ -716,19 +881,32 @@ function delSetting(key: string) {
 
 app.get("/api/admin/backup", requireAuth, requireAdmin, asyncRoute(async (req, res) => {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const tmpDb = path.join(os.tmpdir(), `yaws-backup-${ts}.sqlite`);
+  const token = crypto.randomUUID();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yaws-bak-"));
+  try { fs.chmodSync(tmpDir, 0o700); } catch { /* ignore on win32 */ }
+  const tmpDb = path.join(tmpDir, `${token}.sqlite`);
   const gzipOut = String((req.query as any)?.gzip ?? "") === "1";
   const tmpOut = gzipOut ? `${tmpDb}.gz` : tmpDb;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
   try {
+    wsHub.flushMetrics();
     await db.backup(tmpDb);
+    try { fs.chmodSync(tmpDb, 0o600); } catch { /* ignore */ }
     if (gzipOut) {
       await new Promise<void>((resolve, reject) => {
         const gz = zlib.createGzip({ level: 6 });
         const out = fs.createWriteStream(tmpOut, { mode: 0o600 });
-        fs.createReadStream(tmpDb).pipe(gz).pipe(out);
+        const input = fs.createReadStream(tmpDb);
+        input.on("error", reject);
         out.on("finish", () => resolve());
         out.on("error", reject);
         gz.on("error", reject);
+        input.pipe(gz).pipe(out);
       });
     }
 
@@ -737,49 +915,56 @@ app.get("/api/admin/backup", requireAuth, requireAdmin, asyncRoute(async (req, r
       "content-disposition",
       `attachment; filename="yaws-backup-${ts}.sqlite${gzipOut ? ".gz" : ""}"`
     );
-    fs.createReadStream(tmpOut)
-      .on("error", () => res.status(500).end("read_failed"))
-      .pipe(res)
-      .on("finish", () => {
-        try {
-          if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
-          if (fs.existsSync(tmpDb)) fs.unlinkSync(tmpDb);
-        } catch {
-          // ignore
-        }
-      });
+    const stream = fs.createReadStream(tmpOut);
+    res.once("finish", cleanup);
+    res.once("close", () => {
+      stream.destroy();
+      cleanup();
+    });
+    stream.on("error", () => {
+      cleanup();
+      if (!res.headersSent) res.status(500).end("read_failed");
+      else res.destroy();
+    });
+    stream.pipe(res);
   } catch (e) {
-    try {
-      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
-      if (fs.existsSync(tmpDb)) fs.unlinkSync(tmpDb);
-    } catch {
-      // ignore
-    }
+    cleanup();
     // eslint-disable-next-line no-console
     console.error("[backup] failed", e);
-    res.status(500).json({ error: "backup_failed" });
+    if (!res.headersSent) res.status(500).json({ error: "backup_failed" });
   }
 }));
 
 app.post("/api/admin/restore", requireAuth, requireAdmin, asyncRoute(async (req, res) => {
+  if (restoreUploadInFlight || isRestoring) {
+    return res.status(409).json({ error: "restore_in_progress" });
+  }
   const ct = String(req.headers["content-type"] ?? "");
   if (!ct.startsWith("application/octet-stream")) return res.status(415).json({ error: "bad_content_type" });
 
+  restoreUploadInFlight = true;
   const maxBytes = env.ADMIN_RESTORE_MAX_MB * 1024 * 1024;
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const tmpUpload = path.join(os.tmpdir(), `yaws-restore-${ts}.upload`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yaws-res-"));
+  try { fs.chmodSync(tmpDir, 0o700); } catch { /* ignore */ }
+  const tmpUpload = path.join(tmpDir, `${crypto.randomUUID()}.upload`);
   const out = fs.createWriteStream(tmpUpload, { mode: 0o600 });
 
   let size = 0;
   let aborted = false;
   let shouldExitSoon = false;
+  const cleanupDir = () => {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
   const exitSoon = (code: number) => {
     if (shouldExitSoon) return;
     shouldExitSoon = true;
     setTimeout(() => process.exit(code), 250).unref();
   };
   const abort = (code: number, err: string) => {
+    if (aborted) return;
     aborted = true;
+    if (!isRestoring) restoreUploadInFlight = false;
     try {
       req.destroy();
     } catch {
@@ -790,21 +975,23 @@ app.post("/api/admin/restore", requireAuth, requireAdmin, asyncRoute(async (req,
     } catch {
       // ignore
     }
-    try {
-      if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload);
-      const tmpDb = `${tmpUpload}.sqlite`;
-      if (fs.existsSync(tmpDb)) fs.unlinkSync(tmpDb);
-    } catch {
-      // ignore
-    }
+    cleanupDir();
     // If we already closed SQLite during restore, exit to let Docker restart with a fresh connection.
     if (isRestoring) exitSoon(1);
-    return res.status(code).json({ error: err });
+    if (!res.headersSent) return res.status(code).json({ error: err });
   };
 
   req.on("data", (chunk: Buffer) => {
     size += chunk.length;
     if (size > maxBytes && !aborted) abort(413, "file_too_large");
+  });
+  req.on("close", () => {
+    if (!req.complete && !aborted && !isRestoring) {
+      aborted = true;
+      restoreUploadInFlight = false;
+      try { out.destroy(); } catch { /* ignore */ }
+      cleanupDir();
+    }
   });
   req.on("error", () => {
     if (!aborted) abort(400, "upload_failed");
@@ -921,11 +1108,7 @@ app.post("/api/admin/restore", requireAuth, requireAdmin, asyncRoute(async (req,
         tryRollback(dbPath, bak);
         return abort(500, "replace_failed");
       } finally {
-        try {
-          if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload);
-        } catch {
-          // ignore
-        }
+        cleanupDir();
       }
 
       res.json({ ok: true, restarting: true });
@@ -1003,11 +1186,7 @@ app.post("/api/admin/restore", requireAuth, requireAdmin, asyncRoute(async (req,
           tryRollback(dbPath, bak);
           return abort(500, "replace_failed");
         } finally {
-          try {
-            if (fs.existsSync(tmpUpload)) fs.unlinkSync(tmpUpload);
-          } catch {
-            // ignore
-          }
+          cleanupDir();
         }
 
         res.json({ ok: true, restarting: true });
@@ -1092,7 +1271,9 @@ app.post("/api/admin/telegram/test", requireAuth, requireAdmin, asyncRoute(async
   try {
     const cfg = loadTelegramConfig();
     if (!cfg.token || !cfg.chatId) return res.status(409).json({ error: "telegram_not_configured" });
-    const msg = body.data.message ?? `YAWS 测试通知：${new Date().toLocaleString()}`;
+    const msg = body.data.message
+      ? escapeHtml(body.data.message)
+      : escapeHtml(`YAWS 测试通知：${new Date().toLocaleString()}`);
     await sendTelegram(cfg, msg);
     res.json({ ok: true });
   } catch (e) {
@@ -1115,13 +1296,24 @@ app.put("/api/me/credentials", requireAuth, asyncRoute(async (req, res) => {
   if (!body.success) return res.status(400).json({ error: "bad_request" });
 
   const user = (req as any).user as { id: number; username: string; role: string };
+  const now = Date.now();
+  const credKey = `cred:${user.id}:${loginAttemptKey(req)}`;
+  const retryAfterMs = loginRetryAfterMs(credKey, now);
+  if (retryAfterMs > 0) {
+    res.setHeader("retry-after", String(Math.ceil(retryAfterMs / 1000)));
+    return res.status(429).json({ error: "too_many_attempts" });
+  }
   const row = db
     .prepare("SELECT id, username, password_hash, role FROM users WHERE id = ?")
     .get(user.id) as { id: number; username: string; password_hash: string; role: string } | undefined;
   if (!row) return res.status(404).json({ error: "not_found" });
 
   const ok = await verifyPassword(body.data.currentPassword, row.password_hash);
-  if (!ok) return res.status(401).json({ error: "invalid_credentials" });
+  if (!ok) {
+    recordLoginFailure(credKey, now);
+    return res.status(401).json({ error: "invalid_credentials" });
+  }
+  loginFailures.delete(credKey);
 
   const newUsername = body.data.username?.trim() || row.username;
   const newPasswordHash = body.data.newPassword ? await hashPassword(body.data.newPassword) : row.password_hash;
@@ -1133,8 +1325,10 @@ app.put("/api/me/credentials", requireAuth, asyncRoute(async (req, res) => {
 
   wsHub.closeUser(row.id);
   const version = (db.prepare("SELECT auth_version as version FROM users WHERE id = ?").get(row.id) as { version: number }).version;
-  const token = signToken({ id: row.id, username: newUsername, role: row.role, version }, env.JWT_SECRET);
-  return res.json({ ok: true, token, user: { id: row.id, username: newUsername, role: row.role } });
+  const persist = (req as any).user?.persist !== false;
+  const token = signToken({ id: row.id, username: newUsername, role: row.role, version, persist }, env.JWT_SECRET);
+  setSessionCookie(res, req, token, persist);
+  return res.json({ ok: true, token, user: { id: row.id, username: newUsername, role: row.role }, persist });
 }));
 
 app.get("/api/machines", requireAuth, (_req, res) => {
@@ -1166,8 +1360,12 @@ app.get("/api/machines", requireAuth, (_req, res) => {
         ssh_auth_type as sshAuthType,
         CASE WHEN ssh_password_enc != '' THEN 1 ELSE 0 END as sshHasPassword,
         CASE WHEN ssh_key_enc != '' THEN 1 ELSE 0 END as sshHasKey,
+        ssh_host_fingerprint as sshHostFingerprint,
+        ssh_fingerprint_address as sshFingerprintAddress,
         via_machine_id as viaMachineId,
-        (SELECT name FROM machines v WHERE v.id = machines.via_machine_id) as viaName,
+        (SELECT name FROM machines v WHERE v.id = machines.via_machine_id AND v.deleted_at IS NULL) as viaName,
+        (SELECT COUNT(*) FROM machines c WHERE c.via_machine_id = machines.id AND c.deleted_at IS NULL) as viaChildrenCount,
+        COALESCE(hide_from_public, 0) as hideFromPublic,
         expires_at as expiresAt,
         purchase_amount_cents as purchaseAmountCents,
         billing_cycle as billingCycle,
@@ -1181,18 +1379,39 @@ app.get("/api/machines", requireAuth, (_req, res) => {
       ORDER BY sort_order ASC, id ASC`
     )
     .all(now, now);
+  const sessionCounts = wsHub.activeSessionCounts();
   res.json({
     machines: rows.map((m: any) => {
-      const { anchorDay, periodKey, periodStartAt, periodEndAt, periodRxBytes, periodTxBytes, ...rest } = m;
+      const {
+        anchorDay,
+        periodKey,
+        periodStartAt,
+        periodEndAt,
+        periodRxBytes,
+        periodTxBytes,
+        sshHostFingerprint,
+        sshFingerprintAddress,
+        ...rest
+      } = m;
       const b = billingMonthBoundsUtc(now, anchorDay ?? 1);
+      const normHost = sshHostname(rest.sshHost ?? "").trim().toLowerCase();
+      const sshPort = Number(rest.sshPort ?? 22);
+      const expectedAddr = normHost ? `${normHost}:${sshPort}` : "";
+      const sshTrusted = Boolean(
+        sshHostFingerprint && expectedAddr && sshFingerprintAddress === expectedAddr,
+      );
       return {
         ...rest,
-        sshPort: Number(rest.sshPort ?? 22),
+        sshPort,
         sshAuthType: (rest.sshAuthType ?? "password") as any,
         sshHasPassword: !!rest.sshHasPassword,
         sshHasKey: !!rest.sshHasKey,
+        sshTrusted,
+        hideFromPublic: !!rest.hideFromPublic,
         viaMachineId: Number(rest.viaMachineId ?? 0),
         viaName: rest.viaName ?? "",
+        viaChildrenCount: Number(rest.viaChildrenCount ?? 0),
+        activeSessions: sessionCounts.get(rest.id) ?? 0,
         monthTraffic: periodKey
           ? { month: periodKey, startAt: periodStartAt, endAt: periodEndAt, rxBytes: periodRxBytes ?? 0, txBytes: periodTxBytes ?? 0 }
           : { month: b.periodKey, startAt: b.startAt, endAt: b.endAt, rxBytes: 0, txBytes: 0 },
@@ -1229,7 +1448,11 @@ app.get(/^\/api\/machines\/(?<id>\d+)$/, requireAuth, (req, res) => {
         CASE WHEN machines.ssh_password_enc != '' THEN 1 ELSE 0 END as sshHasPassword,
         CASE WHEN machines.ssh_key_enc != '' THEN 1 ELSE 0 END as sshHasKey,
         machines.via_machine_id as viaMachineId,
-        (SELECT name FROM machines v WHERE v.id = machines.via_machine_id) as viaName,
+        (SELECT name FROM machines v WHERE v.id = machines.via_machine_id AND v.deleted_at IS NULL) as viaName,
+        (SELECT COUNT(*) FROM machines c WHERE c.via_machine_id = machines.id AND c.deleted_at IS NULL) as viaChildrenCount,
+        COALESCE(machines.hide_from_public, 0) as hideFromPublic,
+        machines.ssh_host_fingerprint as sshHostFingerprint,
+        machines.ssh_fingerprint_address as sshFingerprintAddress,
         machines.expires_at as expiresAt,
         machines.purchase_amount_cents as purchaseAmountCents,
         machines.billing_cycle as billingCycle,
@@ -1251,17 +1474,36 @@ app.get(/^\/api\/machines\/(?<id>\d+)$/, requireAuth, (req, res) => {
     .get(now, now, id) as any | undefined;
   if (!m) return res.status(404).json({ error: "not_found" });
 
-  const { anchorDay, periodKey, periodStartAt, periodEndAt, periodRxBytes, periodTxBytes, ...rest } = m;
+  const {
+    anchorDay,
+    periodKey,
+    periodStartAt,
+    periodEndAt,
+    periodRxBytes,
+    periodTxBytes,
+    sshHostFingerprint,
+    sshFingerprintAddress,
+    ...rest
+  } = m;
   const b = billingMonthBoundsUtc(now, anchorDay ?? 1);
+  const normHost = sshHostname(rest.sshHost ?? "").trim().toLowerCase();
+  const sshPort = Number(rest.sshPort ?? 22);
+  const expectedAddr = normHost ? `${normHost}:${sshPort}` : "";
+  const sshTrusted = Boolean(
+    sshHostFingerprint && expectedAddr && sshFingerprintAddress === expectedAddr,
+  );
   res.json({
     machine: {
       ...rest,
-      sshPort: Number(rest.sshPort ?? 22),
+      sshPort,
       sshAuthType: (rest.sshAuthType ?? "password") as any,
       sshHasPassword: !!rest.sshHasPassword,
       sshHasKey: !!rest.sshHasKey,
+      sshTrusted,
+      hideFromPublic: !!rest.hideFromPublic,
       viaMachineId: Number(rest.viaMachineId ?? 0),
       viaName: rest.viaName ?? "",
+      viaChildrenCount: Number(rest.viaChildrenCount ?? 0),
       monthTraffic: periodKey
         ? { month: periodKey, startAt: periodStartAt, endAt: periodEndAt, rxBytes: periodRxBytes ?? 0, txBytes: periodTxBytes ?? 0 }
         : { month: b.periodKey, startAt: b.startAt, endAt: b.endAt, rxBytes: 0, txBytes: 0 },
@@ -1270,62 +1512,61 @@ app.get(/^\/api\/machines\/(?<id>\d+)$/, requireAuth, (req, res) => {
 });
 
 app.get("/api/machines/summary", requireAuth, (_req, res) => {
+  wsHub.flushMetrics();
   const now = Date.now();
-  const rows = db
-    .prepare(
-      `SELECT
-         m.id,
-         m.name,
-         m.notes,
-         m.sort_order as sortOrder,
-         m.group_name as groupName,
-         m.hostname,
-         m.os_name as osName,
-         m.os_version as osVersion,
-         m.arch,
-         m.kernel_version as kernelVersion,
-         m.cpu_model as cpuModel,
-         m.cpu_cores as cpuCores,
-         m.billing_anchor_day as anchorDay,
-         tc.period_key as periodKey,
-         tc.start_at as periodStartAt,
-         tc.end_at as periodEndAt,
-         tc.rx_bytes as periodRxBytes,
-         tc.tx_bytes as periodTxBytes,
-         m.interval_sec as intervalSec,
-         m.agent_ws_url as agentWsUrl,
-         m.ssh_host as sshHost,
-         m.ssh_port as sshPort,
-         m.ssh_user as sshUser,
-         m.ssh_auth_type as sshAuthType,
-         CASE WHEN m.ssh_password_enc != '' THEN 1 ELSE 0 END as sshHasPassword,
-         CASE WHEN m.ssh_key_enc != '' THEN 1 ELSE 0 END as sshHasKey,
-         m.via_machine_id as viaMachineId,
-         (SELECT name FROM machines v WHERE v.id = m.via_machine_id) as viaName,
-         m.expires_at as expiresAt,
-         m.purchase_amount_cents as purchaseAmountCents,
-         m.billing_cycle as billingCycle,
-         m.auto_renew as autoRenew,
-         m.created_at as createdAt,
-         m.updated_at as updatedAt,
-         m.last_seen_at as lastSeenAt,
-         m.online,
-         x.at as metricAt,
-         x.cpu_usage as cpuUsage,
-         x.mem_used as memUsed, x.mem_total as memTotal,
-          x.disk_used as diskUsed, x.disk_total as diskTotal,
-          x.net_rx_bytes as netRxBytes, x.net_tx_bytes as netTxBytes,
-          x.tcp_conn as tcpConn, x.udp_conn as udpConn,
-          x.load_1 as load1, x.load_5 as load5, x.load_15 as load15
-        FROM machines m
-       LEFT JOIN traffic_cycles tc ON tc.machine_id = m.id AND tc.start_at <= ? AND tc.end_at > ?
-       LEFT JOIN metrics x ON x.id = (
-         SELECT id FROM metrics WHERE machine_id = m.id ORDER BY at DESC LIMIT 1
-       )
-       WHERE m.deleted_at IS NULL
-       ORDER BY m.sort_order ASC, m.id ASC`
-    )
-    .all(now, now);
+  const rows = memo(
+    db,
+    `SELECT
+       m.id,
+       m.name,
+       m.notes,
+       m.sort_order as sortOrder,
+       m.group_name as groupName,
+       m.hostname,
+       m.os_name as osName,
+       m.os_version as osVersion,
+       m.arch,
+       m.kernel_version as kernelVersion,
+       m.cpu_model as cpuModel,
+       m.cpu_cores as cpuCores,
+       m.billing_anchor_day as anchorDay,
+       tc.period_key as periodKey,
+       tc.start_at as periodStartAt,
+       tc.end_at as periodEndAt,
+       tc.rx_bytes as periodRxBytes,
+       tc.tx_bytes as periodTxBytes,
+       m.interval_sec as intervalSec,
+       m.agent_ws_url as agentWsUrl,
+       m.ssh_host as sshHost,
+       m.ssh_port as sshPort,
+       m.ssh_user as sshUser,
+       m.ssh_auth_type as sshAuthType,
+       CASE WHEN m.ssh_password_enc != '' THEN 1 ELSE 0 END as sshHasPassword,
+       CASE WHEN m.ssh_key_enc != '' THEN 1 ELSE 0 END as sshHasKey,
+       m.via_machine_id as viaMachineId,
+       (SELECT name FROM machines v WHERE v.id = m.via_machine_id AND v.deleted_at IS NULL) as viaName,
+       COALESCE(m.hide_from_public, 0) as hideFromPublic,
+       m.expires_at as expiresAt,
+       m.purchase_amount_cents as purchaseAmountCents,
+       m.billing_cycle as billingCycle,
+       m.auto_renew as autoRenew,
+       m.created_at as createdAt,
+       m.updated_at as updatedAt,
+       m.last_seen_at as lastSeenAt,
+       m.online,
+       x.at as metricAt,
+       x.cpu_usage as cpuUsage,
+       x.mem_used as memUsed, x.mem_total as memTotal,
+       x.disk_used as diskUsed, x.disk_total as diskTotal,
+       x.net_rx_bytes as netRxBytes, x.net_tx_bytes as netTxBytes,
+       x.tcp_conn as tcpConn, x.udp_conn as udpConn,
+       x.load_1 as load1, x.load_5 as load5, x.load_15 as load15
+     FROM machines m
+     LEFT JOIN traffic_cycles tc ON tc.machine_id = m.id AND tc.start_at <= ? AND tc.end_at > ?
+     LEFT JOIN machine_latest_metrics x ON x.machine_id = m.id
+     WHERE m.deleted_at IS NULL
+     ORDER BY m.sort_order ASC, m.id ASC`
+  ).all(now, now);
 
   res.json({
     machines: rows.map((r: any) => ({
@@ -1435,6 +1676,7 @@ app.post("/api/machines", requireAuth, asyncRoute(async (req, res) => {
   const sshPasswordEnc = body.data.sshPassword ? encryptText(body.data.sshPassword, agentKeySecret) : "";
   const sshKeyEnc = body.data.sshPrivateKey ? encryptText(body.data.sshPrivateKey, agentKeySecret) : "";
   const viaMachineId = body.data.viaMachineId ?? 0;
+  const hideFromPublic = body.data.hideFromPublic ? 1 : 0;
   // Validated before the row exists: a bad relay setting must not leave a
   // half-created machine behind.
   assertVia(db, 0, viaMachineId);
@@ -1448,12 +1690,12 @@ app.post("/api/machines", requireAuth, asyncRoute(async (req, res) => {
          group_name,
          agent_key_hash, agent_key_enc, agent_ws_url,
          ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_password_enc, ssh_key_enc,
-         via_machine_id,
+         via_machine_id, hide_from_public,
          expires_at, purchase_amount_cents, billing_cycle, auto_renew,
          billing_anchor_day,
          created_at, updated_at, online
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
     )
     .run(
       body.data.name,
@@ -1471,6 +1713,7 @@ app.post("/api/machines", requireAuth, asyncRoute(async (req, res) => {
       sshPasswordEnc,
       sshKeyEnc,
       viaMachineId,
+      hideFromPublic,
       body.data.expiresAt ?? null,
       Math.max(0, Math.round((body.data.purchaseAmount ?? 0) * 100)),
       body.data.billingCycle ?? "month",
@@ -1479,6 +1722,7 @@ app.post("/api/machines", requireAuth, asyncRoute(async (req, res) => {
       now,
       now
     );
+  invalidateSummaryCaches();
   const id = Number(info.lastInsertRowid);
   const period = billingMonthBoundsUtc(now, billingAnchorDay);
   res.json({
@@ -1506,6 +1750,8 @@ app.post("/api/machines", requireAuth, asyncRoute(async (req, res) => {
       sshAuthType,
       sshHasPassword: !!body.data.sshPassword,
       sshHasKey: !!body.data.sshPrivateKey,
+      sshTrusted: false,
+      hideFromPublic: !!hideFromPublic,
       viaMachineId,
       viaName: viaMachineId
         ? ((db.prepare("SELECT name FROM machines WHERE id = ?").get(viaMachineId) as any)?.name ?? "")
@@ -1542,6 +1788,7 @@ app.put("/api/machines/order", requireAuth, (req, res) => {
     ids.forEach((id, idx) => stmt.run(idx + 1, id));
   });
   tx();
+  invalidateSummaryCaches();
   res.json({ ok: true });
 });
 
@@ -1584,6 +1831,7 @@ app.put("/api/machines/:id", requireAuth, asyncRoute(async (req, res) => {
          ssh_password_enc = CASE WHEN ? THEN ? ELSE ssh_password_enc END,
          ssh_key_enc = CASE WHEN ? THEN ? ELSE ssh_key_enc END,
          via_machine_id = COALESCE(?, via_machine_id),
+         hide_from_public = COALESCE(?, hide_from_public),
          expires_at = CASE WHEN ? THEN ? ELSE expires_at END,
          billing_anchor_day = CASE WHEN billing_anchor_day = 0 AND ? THEN COALESCE(?, billing_anchor_day) ELSE billing_anchor_day END,
          purchase_amount_cents = COALESCE(?, purchase_amount_cents),
@@ -1609,6 +1857,7 @@ app.put("/api/machines/:id", requireAuth, asyncRoute(async (req, res) => {
     sshKeyEnc,
     // 0 is a value, not "leave as is": clearing a relay has to be possible.
     body.data.viaMachineId ?? null,
+    body.data.hideFromPublic != null ? (body.data.hideFromPublic ? 1 : 0) : null,
     hasExpiresAt ? 1 : 0,
     body.data.expiresAt ?? null,
     hasExpiresAt ? 1 : 0,
@@ -1619,6 +1868,7 @@ app.put("/api/machines/:id", requireAuth, asyncRoute(async (req, res) => {
     now,
     id
   );
+  invalidateSummaryCaches();
   res.json({ ok: true });
 }));
 
@@ -1641,6 +1891,7 @@ app.delete("/api/machines/:id", requireAuth, asyncRoute(async (req, res) => {
     id
   );
   scheduleDeletedMachineCleanup();
+  invalidateSummaryCaches();
   res.json({ ok: true, pendingCleanup: true });
 }));
 
@@ -1677,6 +1928,8 @@ app.post("/api/machines/:id/reset-key", requireAuth, asyncRoute(async (req, res)
     Date.now(),
     id
   );
+  // Immediately disconnect any agent still using the old key.
+  wsHub.closeAgent(id, 1008, "key_reset");
   res.json({ ok: true, agentKey });
 }));
 
@@ -1693,6 +1946,7 @@ app.post("/api/machines/:id/renew", requireAuth, (req, res) => {
   const base = Math.max(Date.now(), row.expiresAt ?? 0);
   const next = addCycle(base, body.data.cycle, body.data.count);
   db.prepare("UPDATE machines SET expires_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL").run(next, Date.now(), id);
+  invalidateSummaryCaches();
   res.json({ ok: true, expiresAt: next });
 });
 
@@ -1700,22 +1954,23 @@ app.get("/api/machines/:id/uptime", requireAuth, (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "bad_id" });
 
-  const row = db.prepare("SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL").get(id) as
+  const row = memo(db, "SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL").get(id) as
     | { id: number }
     | undefined;
   if (!row) return res.status(404).json({ error: "not_found" });
 
-  const hours = Number((req.query as any).hours ?? 24);
-  const bucketMin = Number((req.query as any).bucketMin ?? 5);
-  const offlineAfterMin = Number(getSetting("telegram_offline_after_min") ?? "5");
-
-  const payload = computeUptimeBuckets(db, {
-    machineId: id,
-    hours,
-    bucketMin,
-    offlineAfterMin: Number.isFinite(offlineAfterMin) ? offlineAfterMin : 5,
+  const norm = normalizeUptimeOptions({
+    hours: Number((req.query as any).hours ?? 24),
+    bucketMin: Number((req.query as any).bucketMin ?? 5),
+    offlineAfterMin: Number(getSetting("telegram_offline_after_min") ?? "5"),
   });
+  const key = `${id}:${norm.hours}:${norm.bucketMin}:${norm.offlineAfterMin}`;
+  const cached = adminUptimeCache.get(key);
+  if (cached) return res.json(cached);
 
+  wsHub.flushMetrics();
+  const payload = computeUptimeBuckets(db, { machineId: id, ...norm });
+  adminUptimeCache.set(key, payload);
   res.json(payload);
 });
 
@@ -1739,35 +1994,25 @@ app.get("/api/machines/:id/setup", requireAuth, (req, res) => {
 app.get("/api/machines/:id/metrics", requireAuth, (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "bad_id" });
-  const machine = db.prepare("SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL").get(id) as
+  const machine = memo(db, "SELECT id FROM machines WHERE id = ? AND deleted_at IS NULL").get(id) as
     | { id: number }
     | undefined;
   if (!machine) return res.status(404).json({ error: "not_found" });
+  wsHub.flushMetrics();
   const limit = Math.max(1, Math.min(2000, Number(req.query.limit ?? 200)));
-  const rows = db
-    .prepare(
-      `SELECT
-         at,
-         cpu_usage as cpuUsage,
-         mem_used as memUsed, mem_total as memTotal,
-         disk_used as diskUsed, disk_total as diskTotal,
-         net_rx_bytes as netRxBytes, net_tx_bytes as netTxBytes,
-         tcp_conn as tcpConn, udp_conn as udpConn,
-         load_1 as load1, load_5 as load5, load_15 as load15
-       FROM metrics WHERE machine_id = ? ORDER BY at DESC LIMIT ?`
-    )
-    .all(id, limit);
+  const rows = memo(
+    db,
+    `SELECT
+       at,
+       cpu_usage as cpuUsage,
+       mem_used as memUsed, mem_total as memTotal,
+       disk_used as diskUsed, disk_total as diskTotal,
+       net_rx_bytes as netRxBytes, net_tx_bytes as netTxBytes,
+       tcp_conn as tcpConn, udp_conn as udpConn,
+       load_1 as load1, load_5 as load5, load_15 as load15
+     FROM metrics WHERE machine_id = ? ORDER BY at DESC LIMIT ?`
+  ).all(id, limit);
   res.json({ metrics: rows.reverse() });
-});
-
-app.use((err: any, _req: Request, res: express.Response, _next: express.NextFunction) => {
-  if (err instanceof WorkspaceError) return res.status(err.status).json({ error: err.message });
-  if (err instanceof z.ZodError) return res.status(400).json({ error: "bad_request" });
-  if (err?.type === "entity.too.large") return res.status(413).json({ error: "file_too_large" });
-  // eslint-disable-next-line no-console
-  console.error("[http] unhandled", err);
-  if (res.headersSent) return;
-  res.status(500).json({ error: "internal_error" });
 });
 
 const server = http.createServer(app);
@@ -1780,27 +2025,114 @@ const wsHub = attachWebSockets({
   corsOrigin,
 });
 
-app.get("/api/ssh/sessions", requireAuth, requireAdmin, (_req, res) => {
-  const sessions = db.prepare(`SELECT id, machine_id as machineId, machine_name as machineName,
-    operator, destination, started_at as startedAt, ended_at as endedAt, status, reason
-    FROM ssh_sessions WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 100`).all();
+app.get("/api/ssh/sessions", requireAuth, requireAdmin, (req, res) => {
+  const includeClosed = req.query.includeClosed === "1" || req.query.includeClosed === "true";
+  const rows = (includeClosed
+    ? memo(
+        db,
+        `SELECT id, machine_id as machineId, machine_name as machineName,
+                operator, destination, via_chain as viaChain,
+                started_at as startedAt, ended_at as endedAt, status, reason
+         FROM ssh_sessions ORDER BY started_at DESC LIMIT 100`,
+      ).all()
+    : memo(
+        db,
+        `SELECT id, machine_id as machineId, machine_name as machineName,
+                operator, destination, via_chain as viaChain,
+                started_at as startedAt, ended_at as endedAt, status, reason
+         FROM ssh_sessions WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 100`,
+      ).all()) as any[];
+  const sessions = rows.map((row) => ({
+    ...row,
+    viaChain: (() => {
+      try {
+        const parsed = JSON.parse(String(row.viaChain || "[]"));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    })(),
+  }));
   res.json({ sessions });
+});
+
+app.get("/api/bastion/shortcuts", requireAuth, requireAdmin, (_req, res) => {
+  const shortcuts = db
+    .prepare("SELECT id, name, command, updated_at as updatedAt FROM bastion_shortcuts ORDER BY id DESC")
+    .all();
+  res.json({ shortcuts });
+});
+
+app.post("/api/bastion/shortcuts", requireAuth, requireAdmin, (req, res) => {
+  const body = z
+    .object({ name: z.string().trim().min(1).max(80), command: z.string().min(1).max(16000) })
+    .safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: "bad_request" });
+  const count = (db.prepare("SELECT COUNT(*) as c FROM bastion_shortcuts").get() as { c: number }).c;
+  if (count >= 100) return res.status(409).json({ error: "shortcut_limit" });
+  const now = Date.now();
+  const info = db
+    .prepare("INSERT INTO bastion_shortcuts(name, command, updated_at) VALUES (?, ?, ?)")
+    .run(body.data.name, body.data.command, now);
+  res.status(201).json({
+    shortcut: { id: Number(info.lastInsertRowid), name: body.data.name, command: body.data.command, updatedAt: now },
+  });
+});
+
+app.delete("/api/bastion/shortcuts/:sid", requireAuth, requireAdmin, (req, res) => {
+  const sid = Number(req.params.sid);
+  if (!Number.isInteger(sid) || sid <= 0) return res.status(400).json({ error: "bad_id" });
+  db.prepare("DELETE FROM bastion_shortcuts WHERE id = ?").run(sid);
+  res.json({ ok: true });
 });
 
 app.delete("/api/ssh/sessions/:id", requireAuth, requireAdmin, (req, res) => {
   const id = String(req.params.id ?? "");
   if (!id || id.length > 64) return res.status(400).json({ error: "bad_id" });
-  if (!wsHub.closeSshSession(id)) return res.status(404).json({ error: "not_found" });
-  db.prepare("UPDATE ssh_sessions SET ended_at = ?, status = 'closed', reason = ? WHERE id = ? AND ended_at IS NULL").run(Date.now(), "closed_by_operator", id);
+  const closedLive = wsHub.closeSshSession(id);
+  const info = db
+    .prepare("UPDATE ssh_sessions SET ended_at = ?, status = 'closed', reason = ? WHERE id = ? AND ended_at IS NULL")
+    .run(Date.now(), "closed_by_operator", id);
+  if (!closedLive && info.changes === 0) return res.status(404).json({ error: "not_found" });
   res.json({ ok: true });
 });
 
 const webDist = path.resolve(process.cwd(), "../web/dist");
 if (fs.existsSync(webDist)) {
   app.use("/assets", express.static(path.join(webDist, "assets"), { maxAge: "1y", immutable: true }));
-  app.use(express.static(webDist, { maxAge: 0, etag: true }));
-  app.get("/{*splat}", (req, res) => res.sendFile(path.join(webDist, "index.html")));
+  app.use(
+    express.static(webDist, {
+      maxAge: 0,
+      etag: true,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".html")) {
+          res.setHeader("cache-control", "no-cache, no-store, must-revalidate");
+        }
+      },
+    }),
+  );
+  app.get("/{*splat}", (_req, res) => {
+    res.setHeader("cache-control", "no-cache, no-store, must-revalidate");
+    res.sendFile(path.join(webDist, "index.html"));
+  });
 }
+
+// Keep the error handler last so errors in /api/ssh/sessions and static routes
+// are also sanitized instead of hitting Express's default HTML stack handler.
+app.use((err: any, _req: Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof WorkspaceError) {
+    const payload: Record<string, unknown> = { error: err.message };
+    if ((err as any).hopId != null) payload.hopId = (err as any).hopId;
+    if ((err as any).hopName != null) payload.hopName = (err as any).hopName;
+    return res.status(err.status).json(payload);
+  }
+  if (err instanceof z.ZodError) return res.status(400).json({ error: "bad_request" });
+  if (err?.type === "entity.too.large") return res.status(413).json({ error: "file_too_large" });
+  // eslint-disable-next-line no-console
+  console.error("[http] unhandled", err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: "internal_error" });
+});
 
 server.listen(env.PORT, () => {
   // eslint-disable-next-line no-console
@@ -1810,10 +2142,10 @@ server.listen(env.PORT, () => {
 
 try {
   const users = (db.prepare("SELECT COUNT(*) as c FROM users").get() as any)?.c ?? 0;
-  const machines = (db.prepare("SELECT COUNT(*) as c FROM machines").get() as any)?.c ?? 0;
-  const metrics = (db.prepare("SELECT COUNT(*) as c FROM metrics").get() as any)?.c ?? 0;
+  const machines = (db.prepare("SELECT COUNT(*) as c FROM machines WHERE deleted_at IS NULL").get() as any)?.c ?? 0;
+  // Avoid scanning the full metrics index on startup (wastes page cache on small VPSs).
   // eslint-disable-next-line no-console
-  console.log(`[db] path=${env.DATABASE_PATH} users=${users} machines=${machines} metrics=${metrics}`);
+  console.log(`[db] path=${env.DATABASE_PATH} users=${users} machines=${machines}`);
 } catch (e) {
   // eslint-disable-next-line no-console
   console.error("[db] self-check failed", e);
@@ -1838,7 +2170,11 @@ const NewPasswordSchema = z
   .max(1024)
   .refine((value) => Buffer.byteLength(value, "utf8") <= 72, "password_too_long");
 const BootstrapSchema = z.object({ username: z.string().trim().min(1).max(128), password: NewPasswordSchema });
-const LoginSchema = z.object({ username: z.string().trim().min(1).max(128), password: z.string().min(1).max(1024) });
+const LoginSchema = z.object({
+  username: z.string().trim().min(1).max(128),
+  password: z.string().min(1).max(1024),
+  remember: z.boolean().optional().default(true),
+});
 // The agent WebSocket URL is embedded into a root-level installer script, so keep it to a
 // strict URL shape (empty means "derive it from the request host").
 const AgentWsUrlSchema = z
@@ -1859,6 +2195,7 @@ const MachineCreateSchema = z.object({
   sshPassword: z.string().max(4096).optional(),
   sshPrivateKey: z.string().max(20000).optional(),
   viaMachineId: z.number().int().min(0).optional(),
+  hideFromPublic: z.boolean().optional(),
   expiresAt: z.number().int().nullable().optional(),
   purchaseAmount: z.number().nonnegative().max(1_000_000_000).optional(),
   billingCycle: z.enum(["month", "quarter", "half_year", "year", "two_year", "three_year"]).optional(),
@@ -1878,6 +2215,7 @@ const MachineUpdateSchema = z.object({
   sshPassword: z.string().max(4096).optional(),
   sshPrivateKey: z.string().max(20000).optional(),
   viaMachineId: z.number().int().min(0).optional(),
+  hideFromPublic: z.boolean().optional(),
   expiresAt: z.number().int().nullable().optional(),
   purchaseAmount: z.number().nonnegative().max(1_000_000_000).optional(),
   billingCycle: z.enum(["month", "quarter", "half_year", "year", "two_year", "three_year"]).optional(),
@@ -1904,10 +2242,17 @@ function randomAgentKey() {
 }
 
 function inferAgentWsUrl(req: Request) {
-  const host = req.headers.host ?? "localhost:3001";
-  const xfProto = String(req.headers["x-forwarded-proto"] ?? "");
-  const proto = (xfProto || req.protocol || "http").toLowerCase();
-  const wsProto = proto === "https" ? "wss" : "ws";
+  if (env.PUBLIC_BASE_URL) {
+    try {
+      const u = new URL(env.PUBLIC_BASE_URL);
+      return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}${u.pathname.replace(/\/+$/, "")}/ws/agent`;
+    } catch {
+      // fall through
+    }
+  }
+  const rawHost = String(req.get("host") ?? "localhost:3001").trim();
+  const host = /^[A-Za-z0-9._:\[\]-]+$/.test(rawHost) ? rawHost : "localhost:3001";
+  const wsProto = req.protocol === "https" ? "wss" : "ws";
   return `${wsProto}://${host}/ws/agent`;
 }
 
@@ -1934,40 +2279,63 @@ function addCycle(
 }
 
 function startMetricsPruner() {
-  const retentionMs = env.METRICS_RETENTION_DAYS * 24 * 3600 * 1000;
+  const rawRetentionMs = env.METRICS_RAW_RETENTION_HOURS * 3600 * 1000;
+  const uptimeRetentionMs = env.METRICS_RETENTION_DAYS * 24 * 3600 * 1000;
   const intervalMs = env.METRICS_PRUNE_INTERVAL_MIN * 60 * 1000;
   const deleteBatch = db.prepare(
     `DELETE FROM metrics
      WHERE id IN (
        SELECT id FROM metrics
        WHERE at < ?
-       ORDER BY at ASC
        LIMIT ?
      )`
   );
+  const deleteUptimeRollups = db.prepare("DELETE FROM uptime_buckets_5m WHERE bucket_at < ?");
   let running = false;
+  let lastTruncateAt = 0;
 
   const prune = () => {
     if (running || isRestoring) return;
     running = true;
-    const cutoff = Date.now() - retentionMs;
+    const now = Date.now();
+    const rawCutoff = now - rawRetentionMs;
+    const uptimeCutoff = now - uptimeRetentionMs;
     let deleted = 0;
+    let batches = 0;
 
     const step = () => {
-      if (isRestoring) {
+      if (isRestoring || !db.open) {
         running = false;
         return;
       }
       try {
-        const info = deleteBatch.run(cutoff, METRICS_PRUNE_BATCH);
+        const info = deleteBatch.run(rawCutoff, METRICS_PRUNE_BATCH);
         deleted += info.changes;
-        if (info.changes === METRICS_PRUNE_BATCH) {
-          setTimeout(step, 10).unref();
+        batches += 1;
+        // Cap per-cycle work to 100k rows so huge catch-ups yield cleanly and
+        // checkpoint the WAL instead of growing -wal unboundedly.
+        if (info.changes === METRICS_PRUNE_BATCH && batches < 50) {
+          if (batches % 10 === 0) {
+            try { db.pragma("wal_checkpoint(PASSIVE)"); } catch { /* ignore */ }
+          }
+          setTimeout(step, 25).unref();
           return;
         }
-        if (deleted > 0) {
+        deleteUptimeRollups.run(uptimeCutoff);
+        // Checkpoint WAL after pruning; run TRUNCATE periodically to keep -wal compact.
+        try {
+          if (Date.now() - lastTruncateAt >= 60 * 60_000) {
+            db.pragma("wal_checkpoint(TRUNCATE)");
+            lastTruncateAt = Date.now();
+          } else {
+            db.pragma("wal_checkpoint(PASSIVE)");
+          }
+        } catch {
+          // ignore
+        }
+        if (deleted >= 20_000) {
           // eslint-disable-next-line no-console
-          console.log(`[metrics] pruned ${deleted} rows older than ${env.METRICS_RETENTION_DAYS} days`);
+          console.log(`[metrics] pruned ${deleted} raw rows older than ${env.METRICS_RAW_RETENTION_HOURS}h`);
         }
       } catch (e) {
         // eslint-disable-next-line no-console

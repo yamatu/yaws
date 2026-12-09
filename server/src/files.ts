@@ -195,12 +195,14 @@ export class RemoteFiles {
         ),
       );
       if (before) {
+        // Non-root SSH users editing group-writable files owned by another user
+        // receive EPERM on chown; ignore best-effort ownership preservation.
         await action((cb) =>
           this.sftp.chown(temp, before!.stat.uid, before!.stat.gid, cb),
-        );
+        ).catch(() => {});
         await action((cb) =>
           this.sftp.chmod(temp, before!.stat.mode & 0o777, cb),
-        );
+        ).catch(() => {});
         await action((cb) =>
           this.sftp.writeFile(
             backup!,
@@ -248,6 +250,178 @@ export class RemoteFiles {
       });
       if (backup) await this.pruneBackups(target);
     }
+  }
+  /**
+   * Streams an upload directly from an HTTP Readable stream to SFTP without
+   * buffering 200 MiB in Node.js heap RAM.
+   */
+  async writeStream(
+    value: string,
+    source: NodeJS.ReadableStream,
+    opts: { overwrite?: boolean; limit?: number } = {},
+  ) {
+    const limit = opts.limit ?? FILE_LIMIT;
+    const target = await this.confined("/", value, true);
+    let existingStat: Stats | null = null;
+    try {
+      existingStat = await callback<Stats>((cb) => this.sftp.stat(target, cb));
+    } catch (e) {
+      if ((e as { code?: number }).code !== 2) throw e;
+    }
+    if (existingStat) {
+      if (!existingStat.isFile()) throw new WorkspaceError(400, "not_regular_file");
+      if (!opts.overwrite) throw new WorkspaceError(409, "file_changed");
+    }
+    const temp = path.posix.join(
+      path.posix.dirname(target),
+      `.yaws-${randomUUID()}.tmp`,
+    );
+    const hash = createHash("sha256");
+    let written = 0;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = this.sftp.createWriteStream(temp, {
+          flags: "wx",
+          mode: existingStat ? existingStat.mode & 0o777 : 0o600,
+        });
+        let settled = false;
+        const done = (err?: unknown) => {
+          if (settled) return;
+          settled = true;
+          source.off("data", onData);
+          source.off("end", onEnd);
+          source.off("error", onError);
+          ws.off("error", onError);
+          ws.off("close", onClose);
+          if (err) {
+            ws.destroy();
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
+        const onData = (chunk: Buffer) => {
+          written += chunk.length;
+          if (written > limit) {
+            done(new WorkspaceError(413, "file_too_large"));
+            return;
+          }
+          hash.update(chunk);
+          if (!ws.write(chunk)) {
+            source.pause();
+            ws.once("drain", () => {
+              if (!settled) source.resume();
+            });
+          }
+        };
+        const onEnd = () => ws.end();
+        const onClose = () => done();
+        const onError = (err: unknown) => done(err);
+        source.on("data", onData);
+        source.once("end", onEnd);
+        source.once("error", onError);
+        ws.once("error", onError);
+        ws.once("close", onClose);
+      });
+      if (existingStat) {
+        await action((cb) =>
+          this.sftp.chown(temp, existingStat!.uid, existingStat!.gid, cb),
+        ).catch(() => {});
+        await action((cb) =>
+          this.sftp.chmod(temp, existingStat!.mode & 0o777, cb),
+        ).catch(() => {});
+        try {
+          await action((cb) => this.sftp.ext_openssh_rename(temp, target, cb));
+        } catch (e) {
+          if (
+            !(e instanceof Error) ||
+            (!e.message.includes("does not support") &&
+              (e as { code?: number }).code !== 8)
+          )
+            throw e;
+          const rollback = `${temp}.original`;
+          await action((cb) => this.sftp.rename(target, rollback, cb));
+          try {
+            await action((cb) => this.sftp.rename(temp, target, cb));
+          } catch (writeError) {
+            try {
+              await action((cb) => this.sftp.rename(rollback, target, cb));
+            } catch {
+              throw new WorkspaceError(500, `restore_required:${rollback}`);
+            }
+            throw writeError;
+          }
+          await action((cb) => this.sftp.unlink(rollback, cb));
+        }
+      } else {
+        await action((cb) => this.sftp.rename(temp, target, cb));
+      }
+      return { path: target, revision: hash.digest("hex"), bytes: written, backup: null };
+    } finally {
+      await action((cb) => this.sftp.unlink(temp, cb)).catch((e: unknown) => {
+        if ((e as { code?: number }).code !== 2)
+          console.warn("[sftp] temporary file cleanup failed");
+      });
+    }
+  }
+  /**
+   * Streams a file directly from SFTP to an HTTP Writable stream without
+   * buffering 200 MiB in Node.js heap RAM.
+   */
+  async readToStream(
+    value: string,
+    onReady: (info: { path: string; size: number }) => NodeJS.WritableStream,
+    limit = FILE_LIMIT,
+  ) {
+    const actual = await this.canonical(value);
+    const stat = await callback<Stats>((cb) => this.sftp.stat(actual, cb));
+    if (!stat.isFile()) throw new WorkspaceError(400, "not_regular_file");
+    if (stat.size > limit) throw new WorkspaceError(413, "file_too_large");
+    const dest = onReady({ path: actual, size: stat.size });
+    await new Promise<void>((resolve, reject) => {
+      const rs = this.sftp.createReadStream(actual, { highWaterMark: 128 * 1024 });
+      let sent = 0;
+      let settled = false;
+      const done = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        rs.off("data", onData);
+        rs.off("error", onError);
+        rs.off("end", onEnd);
+        dest.off("error", onError);
+        dest.off("close", onDestClose);
+        if (err) {
+          rs.destroy();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const onData = (chunk: Buffer) => {
+        sent += chunk.length;
+        if (sent > limit) {
+          done(new WorkspaceError(413, "file_too_large"));
+          return;
+        }
+        if (!dest.write(chunk)) {
+          rs.pause();
+          dest.once("drain", () => {
+            if (!settled) rs.resume();
+          });
+        }
+      };
+      const onEnd = () => {
+        dest.end();
+        done();
+      };
+      const onDestClose = () => done();
+      const onError = (err: unknown) => done(err);
+      rs.on("data", onData);
+      rs.once("end", onEnd);
+      rs.once("error", onError);
+      dest.once("error", onError);
+      dest.once("close", onDestClose);
+    });
   }
   /**
    * Best effort: drop all but the newest `BACKUP_KEEP` rollback copies of `target`.
@@ -321,11 +495,17 @@ export async function withFiles<T>(
   if (signal?.aborted) ctrl.abort();
   let client: Client | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let done = false;
   try {
     return await Promise.race([
       (async () => {
-        client = await connectMachine(db, machineId, secret, ctrl.signal);
-        const sftp = await callback<SFTPWrapper>((cb) => client!.sftp(cb));
+        const connected = await connectMachine(db, machineId, secret, ctrl.signal);
+        if (done || ctrl.signal.aborted) {
+          connected.destroy();
+          throw new WorkspaceError(499, "cancelled");
+        }
+        client = connected;
+        const sftp = await callback<SFTPWrapper>((cb) => connected.sftp(cb));
         return fn(new RemoteFiles(sftp));
       })(),
       new Promise<never>((_resolve, reject) => {
@@ -336,6 +516,7 @@ export async function withFiles<T>(
       }),
     ]);
   } finally {
+    done = true;
     clearTimeout(timer);
     ctrl.abort();
     client?.destroy();
@@ -382,6 +563,9 @@ export async function runCommand(
       throw e;
     },
   );
+  const onCtrlAbort = () => client.destroy();
+  ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true });
+  if (ctrl.signal.aborted) client.destroy();
   try {
     return await new Promise<{ output: string; code: number | null }>(
       (resolve, reject) => {
@@ -399,20 +583,70 @@ export async function runCommand(
           `cd -- ${shellQuote(remotePath(root))} && (\n${command}\n)`,
           (err, stream) => {
             if (err) return reject(new WorkspaceError(502, "exec_failed"));
-            let length = 0;
-            const chunks: Buffer[] = [];
+            // Keep head (32 KiB) + tail (96 KiB) ring buffer so verbose commands
+            // (logs, builds, apt) preserve diagnostics instead of crashing with 413.
+            const HEAD_LIMIT = 32 * 1024;
+            const TAIL_LIMIT = 96 * 1024;
+            const MAX_READ = 2 * 1024 * 1024;
+            let totalBytes = 0;
+            let headBytes = 0;
+            const headChunks: Buffer[] = [];
+            let tailBytes = 0;
+            const tailChunks: Buffer[] = [];
+            let truncated = false;
             const onData = (data: Buffer) => {
-              length += data.length;
-              if (length > 256 * 1024) {
+              totalBytes += data.length;
+              if (!truncated && headBytes + data.length <= HEAD_LIMIT) {
+                headChunks.push(data);
+                headBytes += data.length;
+                return;
+              }
+              if (!truncated && headBytes < HEAD_LIMIT) {
+                const take = HEAD_LIMIT - headBytes;
+                headChunks.push(data.subarray(0, take));
+                headBytes += take;
+                const rest = data.subarray(take);
+                if (rest.length) {
+                  tailChunks.push(rest);
+                  tailBytes += rest.length;
+                }
+              } else {
+                tailChunks.push(data);
+                tailBytes += data.length;
+              }
+              while (tailBytes > TAIL_LIMIT && tailChunks.length > 1) {
+                const dropped = tailChunks.shift()!;
+                tailBytes -= dropped.length;
+                truncated = true;
+              }
+              if (tailBytes > TAIL_LIMIT && tailChunks.length === 1) {
+                tailChunks[0] = tailChunks[0].subarray(tailBytes - TAIL_LIMIT);
+                tailBytes = tailChunks[0].length;
+                truncated = true;
+              }
+              if (totalBytes > MAX_READ) {
+                truncated = true;
                 stream.close();
-                reject(new WorkspaceError(413, "command_output_limit"));
-              } else chunks.push(data);
+              }
             };
             stream.on("data", onData);
             stream.stderr.on("data", onData);
-            stream.once("close", (code: number | null) =>
-              resolve({ output: Buffer.concat(chunks).toString("utf8"), code }),
-            );
+            stream.once("close", (code: number | null) => {
+              if (!truncated) {
+                resolve({
+                  output: Buffer.concat([...headChunks, ...tailChunks]).toString("utf8"),
+                  code,
+                });
+                return;
+              }
+              const headText = Buffer.concat(headChunks).toString("utf8");
+              const tailText = Buffer.concat(tailChunks).toString("utf8");
+              const omitted = Math.max(0, totalBytes - headBytes - tailBytes);
+              resolve({
+                output: `${headText}\n\n... [输出过大，已省略中间 ${Math.round(omitted / 1024)} KiB，保留开头与末尾诊断内容] ...\n\n${tailText}`,
+                code,
+              });
+            });
             stream.once("error", () =>
               reject(new WorkspaceError(502, "exec_failed")),
             );
@@ -422,6 +656,7 @@ export async function runCommand(
     );
   } finally {
     clearTimeout(timer);
+    ctrl.signal.removeEventListener("abort", onCtrlAbort);
     client.destroy();
     signal?.removeEventListener("abort", abort);
   }

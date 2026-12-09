@@ -21,10 +21,17 @@ import {
   githubCopilotProvider,
 } from "@earendil-works/pi-ai/providers/github-copilot";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
-import { antigravityModel, createAntigravityProvider, discoverAntigravityModels } from "./ai-antigravity.js";
+import {
+  ANTIGRAVITY_API_BASE,
+  ANTIGRAVITY_LEGACY_API_BASE,
+  antigravityModel,
+  createAntigravityProvider,
+  discoverAntigravityModels,
+} from "./ai-antigravity.js";
 import { encryptText, decryptText } from "./crypto.js";
 import type { Db } from "./db.js";
 import { WorkspaceError } from "./ssh.js";
+import { isContextOverflowError } from "./ai-context.js";
 import type { AIConfig } from "./ai-profiles.js";
 import type { ModelDelta, ModelTurn } from "./ai.js";
 
@@ -63,8 +70,11 @@ export function checkOfficialConfig(config: AIConfig) {
   if (!id) return;
   if (!officialProvider(id) || !(id === "antigravity" ? antigravityModel(config.model) : officialModel(id, config.model)))
     throw new WorkspaceError(400, "official_model_invalid");
+  const baseOk = id === "antigravity"
+    ? (config.baseUrl === ANTIGRAVITY_API_BASE || config.baseUrl === ANTIGRAVITY_LEGACY_API_BASE)
+    : config.baseUrl === providers.get(id)!.baseUrl;
   if (
-    config.baseUrl !== providers.get(id)!.baseUrl ||
+    !baseOk ||
     config.apiKey || config.allowPrivate || config.protocol !== "chat" ||
     (!!config.reasoning && !["minimal", "low", "medium", "high", "xhigh", "max"]
       .includes(config.reasoning))
@@ -187,11 +197,15 @@ export class OfficialModels {
       let discoveredModels = item.models;
       if (item.id === "antigravity" && credential?.type === "oauth") {
         try {
-          discoveredModels = await discoverAntigravityModels(credential.access);
+          const resolved = await this.models.getAuth(item.id);
+          const access = resolved?.auth.apiKey ?? credential.access;
+          const projectHint = resolved?.auth.headers?.["x-yaws-antigravity-project"] ?? undefined;
+          discoveredModels = await discoverAntigravityModels(access, undefined, projectHint);
         } catch { /* Keep the last known catalog if the upstream is temporarily unavailable. */ }
       }
-      const available = providers.get(item.id)!.filterModels?.(
-        providers.get(item.id)!.getModels(), credential,
+      const provider = this.models.getProvider(item.id) ?? providers.get(item.id)!;
+      const available = provider.filterModels?.(
+        provider.getModels(), credential,
       );
       return {
         ...item,
@@ -254,11 +268,13 @@ export class OfficialModels {
       },
     }).then(() => {
       if (login.status === "running") { login.status = "done"; login.event = null; }
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (login.status === "running") {
         login.status = login.controller.signal.aborted ? "cancelled" : "failed";
-        // Provider errors may contain tokens; never return them to the UI.
-        login.event = null;
+        // Provider errors may contain tokens. Show only a short diagnostic so
+        // an operator can distinguish OAuth rejection from network failure.
+        const message = error instanceof Error ? error.message : "官方授权失败";
+        login.event = { type: "info", message: message.slice(0, 240) };
       }
     }).finally(() => {
       clearTimeout(timer);
@@ -336,11 +352,41 @@ export class OfficialModels {
       ? antigravityModel(config.model)
       : this.models.getModel(config.officialProvider, config.model);
     if (!model) throw new WorkspaceError(400, "official_model_invalid");
-    if (!await this.credentials.read(config.officialProvider))
+    const storedCredential = await this.credentials.read(config.officialProvider);
+    if (!storedCredential)
       throw new WorkspaceError(409, "official_not_logged_in");
+    if (
+      config.officialProvider === "antigravity" &&
+      storedCredential.type === "oauth" &&
+      (storedCredential as { authVersion?: number }).authVersion !== 2
+    ) {
+      throw new WorkspaceError(401, "official_auth_expired");
+    }
     if (!(await this.models.getAvailable(config.officialProvider))
-      .some((entry) => entry.id === model.id))
-      throw new WorkspaceError(409, "official_model_unavailable");
+      .some((entry) => entry.id === model.id)) {
+      if (config.officialProvider === "antigravity") {
+        let resolved;
+        try {
+          resolved = await this.models.getAuth("antigravity", { signal });
+        } catch (error) {
+          if (error instanceof ModelsError && error.code === "oauth")
+            throw new WorkspaceError(401, "official_auth_expired");
+          throw error;
+        }
+        if (resolved?.auth.apiKey) {
+          try {
+            await discoverAntigravityModels(
+              resolved.auth.apiKey,
+              signal,
+              resolved.auth.headers?.["x-yaws-antigravity-project"] ?? undefined,
+            );
+          } catch { /* Keep the existing catalog if upstream discovery is unavailable. */ }
+        }
+      }
+      if (!(await this.models.getAvailable(config.officialProvider))
+        .some((entry) => entry.id === model.id))
+        throw new WorkspaceError(409, "official_model_unavailable");
+    }
     const context = toContext(body, model);
     let message: AssistantMessage | null = null;
     try {
@@ -373,8 +419,24 @@ export class OfficialModels {
           });
         }
         if (event.type === "done") message = event.message;
-        if (event.type === "error")
+        if (event.type === "error") {
+          const detail = event.error?.errorMessage ?? "";
+          if (isContextOverflowError(400, detail))
+            throw new WorkspaceError(413, "ai_context_overflow");
+          if (config.officialProvider === "antigravity") {
+            if (/\b401\b/.test(detail))
+              throw new WorkspaceError(401, "official_auth_expired");
+            if (/\b403\b/.test(detail))
+              throw new WorkspaceError(403, "official_model_permission");
+            if (/\b429\b/.test(detail))
+              throw new WorkspaceError(429, "official_model_rate_limited");
+            if (/\b404\b/.test(detail))
+              throw new WorkspaceError(409, "official_model_unavailable");
+          }
+          if (/\b429\b|rate.?limit/i.test(detail))
+            throw new WorkspaceError(429, "official_model_rate_limited");
           throw new WorkspaceError(502, "official_model_failed");
+        }
       }
     } catch (error) {
       if (signal.aborted) throw new WorkspaceError(499, "cancelled");

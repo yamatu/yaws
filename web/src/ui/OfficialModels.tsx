@@ -61,7 +61,10 @@ export function OfficialModels({ onAdd }: {
           setLoginId("");
           try { sessionStorage.removeItem(LOGIN_KEY); } catch { /* private mode */ }
           if (data.status === "done") void refresh();
-          if (data.status === "failed") setError("官方登录失败，请重试或检查主控能否访问提供商");
+          if (data.status === "failed") {
+            const detail = data.event?.type === "info" ? `：${data.event.message}` : "";
+            setError(`官方登录失败${detail}`);
+          }
         }
       } catch (e) {
         if (alive) {

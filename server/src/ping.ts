@@ -62,6 +62,15 @@ export function createPingService(
   let singleActive = 0;
   let stopped = false;
   let lastPrune = 0;
+  let cachedMonitors: Monitor[] | null = null;
+  let monitorsCacheAt = 0;
+  const invalidateMonitors = () => { cachedMonitors = null; };
+  const getScheduledMonitors = (now: number): Monitor[] => {
+    if (cachedMonitors && now - monitorsCacheAt < 15_000) return cachedMonitors;
+    cachedMonitors = scheduled.all() as Monitor[];
+    monitorsCacheAt = now;
+    return cachedMonitors;
+  };
   const insert = db.prepare(
     "INSERT INTO ping_samples (monitor_id, at, latency_ms, error) VALUES (?, ?, ?, ?)",
   );
@@ -97,7 +106,7 @@ export function createPingService(
     if (stopped || !available()) return;
     try {
       const now = Date.now();
-      const monitors = (scheduled.all() as Monitor[]).sort(
+      const monitors = [...getScheduledMonitors(now)].sort(
         (a, b) => (due.get(a.id) ?? 0) - (due.get(b.id) ?? 0),
       );
       for (const m of monitors) {
@@ -220,6 +229,7 @@ export function createPingService(
         body.data.intervalSec,
         Date.now(),
       );
+    invalidateMonitors();
     res.status(201).json({ monitor: getMonitor.get(info.lastInsertRowid) });
     tick();
   });
@@ -237,6 +247,7 @@ export function createPingService(
     );
     active.get(id)?.abort();
     due.delete(id);
+    invalidateMonitors();
     res.json({ ok: true });
   });
   router.delete("/monitors/:id", (req, res) => {
@@ -246,6 +257,7 @@ export function createPingService(
     active.get(id)?.abort();
     due.delete(id);
     db.prepare("DELETE FROM ping_monitors WHERE id = ?").run(id);
+    invalidateMonitors();
     res.json({ ok: true });
   });
   router.get("/monitors/:id/samples", (req, res) => {

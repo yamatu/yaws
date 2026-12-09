@@ -32,9 +32,21 @@ function nodeEntry(dir: string, pkg: Record<string, unknown>): string | null {
   }
   if (typeof pkg.main === "string") candidates.push(pkg.main);
   candidates.push("dist/index.js", "build/index.js", "index.js", "dist/index.mjs", "index.mjs");
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(dir);
+  } catch {
+    return null;
+  }
   for (const candidate of candidates) {
     const file = path.resolve(dir, candidate);
-    if (file.startsWith(dir + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+    if (!fs.existsSync(file)) continue;
+    try {
+      const realFile = fs.realpathSync(file);
+      if (realFile.startsWith(realDir + path.sep) && fs.statSync(realFile).isFile()) return realFile;
+    } catch {
+      continue;
+    }
   }
   return null;
 }

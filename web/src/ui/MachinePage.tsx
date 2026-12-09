@@ -144,18 +144,6 @@ export function MachinePage() {
           }
           if (ev.type === "metrics" && ev.machineId === machineId) {
             if (ev.monthTraffic) {
-              setMachine((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      monthTraffic: {
-                        month: ev.monthTraffic!.month,
-                        rxBytes: ev.monthTraffic!.rxBytes,
-                        txBytes: ev.monthTraffic!.txBytes,
-                      },
-                    }
-                  : prev
-              );
               setMonthRows((prev) => {
                 const i = prev.findIndex((r) => r.month === ev.monthTraffic!.month);
                 const row = {
@@ -188,7 +176,24 @@ export function MachinePage() {
               load15: ev.metric.load?.l15 ?? 0,
             };
             setMetrics((prev) => [...prev.filter((item) => item.at !== metric.at).slice(-299), metric]);
-            setMachine((prev) => (prev ? { ...prev, lastSeenAt: metric.at, online: 1 } : prev));
+            setMachine((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    lastSeenAt: metric.at,
+                    online: 1,
+                    ...(ev.monthTraffic
+                      ? {
+                          monthTraffic: {
+                            month: ev.monthTraffic.month,
+                            rxBytes: ev.monthTraffic.rxBytes,
+                            txBytes: ev.monthTraffic.txBytes,
+                          },
+                        }
+                      : {}),
+                  }
+                : prev,
+            );
           }
         },
         onClose: () => {},
@@ -227,13 +232,34 @@ export function MachinePage() {
         });
     };
     loadUptime();
-    const timer = window.setInterval(loadUptime, 60_000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) loadUptime();
+    }, 60_000);
     return () => {
       alive = false;
       ac.abort();
       window.clearInterval(timer);
     };
   }, [machineId, uptimeHours]);
+
+  const uptimeBucketsEl = useMemo(() => {
+    if (!uptime) return null;
+    const fmt = new Intl.DateTimeFormat(undefined, {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return uptime.buckets.map((b) => (
+      <div
+        key={b.at}
+        title={`${fmt.format(b.at)} · ${b.state === "up" ? "在线" : b.state === "warn" ? "可能掉线" : "离线"}`}
+        className={`h-3 rounded-sm border border-white/[0.06] ${
+          b.state === "up" ? "bg-emerald-400" : b.state === "warn" ? "bg-amber-400" : "bg-rose-500"
+        }`}
+      />
+    ));
+  }, [uptime]);
 
   const last = metrics.length ? metrics[metrics.length - 1] : null;
   const prev = metrics.length >= 2 ? metrics[metrics.length - 2] : null;
@@ -433,15 +459,7 @@ export function MachinePage() {
             </div>
 
             <div className="grid grid-cols-[repeat(auto-fit,minmax(10px,1fr))] gap-1">
-              {uptime.buckets.map((b) => (
-                <div
-                  key={b.at}
-                  title={`${new Date(b.at).toLocaleString()} · ${b.state === "up" ? "在线" : b.state === "warn" ? "可能掉线" : "离线"}`}
-                  className={`h-3 rounded-sm border border-white/[0.06] ${
-                    b.state === "up" ? "bg-emerald-400" : b.state === "warn" ? "bg-amber-400" : "bg-rose-500"
-                  }`}
-                />
-              ))}
+              {uptimeBucketsEl}
             </div>
 
             <div className="mt-2 text-xs text-white/50">

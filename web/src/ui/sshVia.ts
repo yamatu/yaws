@@ -39,6 +39,31 @@ export function viaLabel(hosts: ViaHost[], id: number): string {
   return names.length ? `经由 ${names.join(" → ")}` : "";
 }
 
+/** Maximum depth of downstream machines currently reaching the network through `id`. */
+export function downstreamDepth(hosts: ViaHost[], id: number): number {
+  if (!id) return 0;
+  const children = new Map<number, number[]>();
+  for (const h of hosts) {
+    if (!h.viaMachineId) continue;
+    const list = children.get(h.viaMachineId);
+    if (list) list.push(h.id);
+    else children.set(h.viaMachineId, [h.id]);
+  }
+  let max = 0;
+  const visited = new Set<number>([id]);
+  const stack: Array<{ node: number; depth: number }> = [{ node: id, depth: 0 }];
+  while (stack.length) {
+    const { node, depth } = stack.pop()!;
+    if (depth > max) max = depth;
+    for (const child of children.get(node) ?? []) {
+      if (visited.has(child)) continue;
+      visited.add(child);
+      stack.push({ node: child, depth: depth + 1 });
+    }
+  }
+  return max;
+}
+
 /**
  * Hosts that may serve as the relay of `id`. `keep` is the relay already stored
  * on `id`: it stays in the list even if it may no longer be chosen (for example
@@ -50,13 +75,15 @@ export function viaCandidates<T extends ViaHost>(
   id: number,
   keep = 0,
 ): T[] {
+  const down = id > 0 ? downstreamDepth(hosts, id) : 0;
   return hosts.filter((host) => {
     if (host.id === id) return false;
     if (host.id === keep) return true;
     // Naming a host that already reaches us would close a loop…
     if (viaChain(hosts, host.id).includes(id)) return false;
-    // …and stacking on top of a two-hop chain would be one relay too many.
-    return viaChain(hosts, host.id).length - 1 < MAX_VIA_DEPTH;
+    // …and stacking on top of a two-hop chain (including our own children) would exceed MAX_VIA_DEPTH.
+    const upstreamAfterLink = viaChain(hosts, host.id).length;
+    return upstreamAfterLink + down <= MAX_VIA_DEPTH;
   });
 }
 

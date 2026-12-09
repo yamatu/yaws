@@ -14,6 +14,7 @@
 
 export type ProgressKind =
   | "thinking"
+  | "compacting"
   | "tool"
   | "writing"
   | "continuing"
@@ -86,6 +87,9 @@ export function acceptEvent(prev: Progress | null, event: Event): Progress | nul
   if (kind === "phase") {
     // Reserved for a future server-side phase hint.
     return { ...prev, kind: "thinking", step: prev.step + 1, last: "" };
+  }
+  if (kind === "compacting") {
+    return { ...prev, kind: "compacting", last: "" };
   }
   if (kind === "tool") {
     const tool = (event.tool ?? {}) as Record<string, unknown>;
@@ -183,6 +187,8 @@ export function progressLabel(
   const step = `第 ${progress.step} 步`;
   const target = progress.detail ? ` ${progress.detail}` : "";
   switch (progress.kind) {
+    case "compacting":
+      return `${step} · 正在压缩上下文以防溢出… · ${time}`;
     case "tool":
       return `${step} · ${toolVerb(progress.tool)}${target} · ${time}`;
     case "writing":
@@ -215,7 +221,7 @@ export function progressLabel(
 export function progressTone(progress: Progress): "busy" | "ok" | "warn" | "bad" {
   if (progress.kind === "done") return progress.pending > 0 ? "warn" : "ok";
   if (progress.kind === "waiting") return "warn";
-  if (progress.kind === "continuing") return "warn";
+  if (progress.kind === "continuing" || progress.kind === "compacting") return "warn";
   if (progress.kind === "failed") return "bad";
   if (progress.kind === "stopped") return "warn";
   return "busy";

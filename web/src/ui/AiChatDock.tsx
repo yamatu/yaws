@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { GripHorizontal, Move, Sparkles, X } from "lucide-react";
-import { AiChat } from "./AiChat";
+const AiChat = lazy(() => import("./AiChat").then((m) => ({ default: m.AiChat })));
 import {
   DOCK_KEY,
   clampBox,
@@ -144,12 +144,14 @@ export function AiChatDock({
         aria-label="AI 助手"
         style={area ? { top: area.top, height: area.height } : undefined}
       >
-        <AiChat
-          machineId={machineId}
-          initialRoot={initialRoot}
-          compact
-          onClose={() => onToggle(false)}
-        />
+        <Suspense fallback={<div className="p-4 text-sm text-white/45">正在加载 AI 助手…</div>}>
+          <AiChat
+            machineId={machineId}
+            initialRoot={initialRoot}
+            compact
+            onClose={() => onToggle(false)}
+          />
+        </Suspense>
       </aside>
     );
 
@@ -230,7 +232,9 @@ export function AiChatDock({
           <X size={17} />
         </button>
       </div>
-      <AiChat machineId={machineId} initialRoot={initialRoot} compact />
+      <Suspense fallback={<div className="p-4 text-sm text-white/45">正在加载 AI 助手…</div>}>
+        <AiChat machineId={machineId} initialRoot={initialRoot} compact />
+      </Suspense>
       <span
         className="ai-dock-resize"
         title="拖动调整大小"

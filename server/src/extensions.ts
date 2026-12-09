@@ -85,8 +85,39 @@ export type ExtensionSource =
   | { kind: "local"; dir: string };
 
 /** npm specs are handed to `npm install`, so keep them free of shell syntax. */
-const NPM_SPEC = /^(@[a-z0-9-._~]+\/)?[a-z0-9-._~]+(@[a-zA-Z0-9-._~^<>=*+]+)?$/;
+const NPM_SPEC = /^(@[a-z0-9-._~]+\/)?[a-z0-9-._~]+(@[a-zA-Z0-9-._~=*+]+)?$/;
 const GIT_URL = /^[A-Za-z0-9@:/._~+-]+$/;
+
+function safeChildEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const allow = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+    "TZ", "TERM", "TMPDIR", "TEMP", "TMP", "NODE_ENV", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "XDG_DATA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC", "PATHEXT",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+  ];
+  const base: NodeJS.ProcessEnv = {};
+  for (const key of allow) {
+    if (process.env[key] !== undefined) base[key] = process.env[key];
+  }
+  return { ...base, ...extra };
+}
+
+/** Resolves `candidate` and rejects any path traversal or symlink escape outside `baseDir`. */
+function containedRealPath(baseDir: string, candidate: string): string | null {
+  try {
+    const realBase = fs.realpathSync(baseDir);
+    const resolved = path.resolve(baseDir, candidate);
+    if (!fs.existsSync(resolved)) return null;
+    const realTarget = fs.realpathSync(resolved);
+    if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
 
 function splitVersion(spec: string): { name: string; version: string } {
   const at = spec.lastIndexOf("@");
@@ -116,12 +147,17 @@ function gitSource(spec: string): ExtensionSource {
   const { url: raw, ref } = splitGitRef(spec);
   if (!GIT_URL.test(raw) || !raw.includes("/") || raw.startsWith("-"))
     throw new WorkspaceError(400, "extension_source_invalid");
-  if (ref && !/^[A-Za-z0-9._/-]+$/.test(ref))
+  if (ref && (ref.startsWith("-") || !/^[A-Za-z0-9._/-]+$/.test(ref)))
+    throw new WorkspaceError(400, "extension_source_invalid");
+  // Reject dangerous git transports such as file:// or ext::.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^(https?|ssh|git):\/\//i.test(raw))
+    throw new WorkspaceError(400, "extension_source_invalid");
+  if (/^ext::/i.test(raw))
     throw new WorkspaceError(400, "extension_source_invalid");
   // `git:github.com/user/repo` has no scheme, which git would read as a local
   // path; scp-style `git@host:user/repo` is already a valid remote.
   const url =
-    /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || SCP_GIT.test(raw) ? raw : `https://${raw}`;
+    /^(https?|ssh|git):\/\//i.test(raw) || SCP_GIT.test(raw) ? raw : `https://${raw}`;
   return { kind: "git", url, ref };
 }
 
@@ -358,17 +394,22 @@ function manifestFiles(dir: string, patterns: string[] | undefined): string[] {
   for (const pattern of patterns) {
     if (typeof pattern !== "string") continue;
     if (pattern.startsWith("!")) {
-      exclude.add(path.resolve(dir, pattern.slice(1)));
+      const ex = containedRealPath(dir, pattern.slice(1));
+      if (ex) exclude.add(ex);
       continue;
     }
     // A trailing /* (or a directory) means "every module in there".
     const bare = pattern.replace(/\/\*+$/, "");
-    const target = path.resolve(dir, bare);
-    if (!fs.existsSync(target)) continue;
-    if (fs.statSync(target).isDirectory()) include.push(...javaScriptFiles(target));
-    else include.push(target);
+    const target = containedRealPath(dir, bare);
+    if (!target) continue;
+    if (fs.statSync(target).isDirectory()) {
+      for (const file of javaScriptFiles(target)) {
+        const safe = containedRealPath(dir, file);
+        if (safe) include.push(safe);
+      }
+    } else include.push(target);
   }
-  return include.filter((file) => !exclude.has(path.resolve(file))).sort();
+  return include.filter((file) => !exclude.has(file)).sort();
 }
 
 /** Minimal front matter reader: `---\nname: x\ndescription: y\n---`. */
@@ -410,8 +451,8 @@ function readSkills(dir: string, patterns: string[] | undefined): ExtensionSkill
   const targets = patterns?.length ? patterns : fs.existsSync(dir) ? ["."] : [];
   for (const pattern of targets) {
     if (typeof pattern !== "string" || pattern.startsWith("!")) continue;
-    const target = path.resolve(dir, pattern.replace(/\/\*+$/, ""));
-    if (!fs.existsSync(target)) continue;
+    const target = containedRealPath(dir, pattern.replace(/\/\*+$/, ""));
+    if (!target) continue;
     const stat = fs.statSync(target);
     const files: Array<{ file: string; fallback: string }> = [];
     if (stat.isFile()) files.push({ file: target, fallback: path.basename(target, ".md") });
@@ -419,10 +460,11 @@ function readSkills(dir: string, patterns: string[] | undefined): ExtensionSkill
       // `skills/name/SKILL.md` (pi layout) and flat `skills/name.md` both work.
       for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
         if (entry.isDirectory()) {
-          const skill = path.join(target, entry.name, "SKILL.md");
-          if (fs.existsSync(skill)) files.push({ file: skill, fallback: entry.name });
+          const skill = containedRealPath(dir, path.join(target, entry.name, "SKILL.md"));
+          if (skill) files.push({ file: skill, fallback: entry.name });
         } else if (entry.name.toLowerCase().endsWith(".md")) {
-          files.push({ file: path.join(target, entry.name), fallback: path.basename(entry.name, ".md") });
+          const skill = containedRealPath(dir, path.join(target, entry.name));
+          if (skill) files.push({ file: skill, fallback: path.basename(entry.name, ".md") });
         }
       }
     }
@@ -451,12 +493,12 @@ function readPrompts(dir: string, patterns: string[] | undefined): ExtensionProm
   const targets = patterns?.length ? patterns : fs.existsSync(dir) ? ["."] : [];
   for (const pattern of targets) {
     if (typeof pattern !== "string" || pattern.startsWith("!")) continue;
-    const target = path.resolve(dir, pattern.replace(/\/\*+$/, ""));
-    if (!fs.existsSync(target)) continue;
+    const target = containedRealPath(dir, pattern.replace(/\/\*+$/, ""));
+    if (!target) continue;
     const stat = fs.statSync(target);
     const files = stat.isFile()
       ? [target]
-      : markdownFiles(target);
+      : markdownFiles(target).map((f) => containedRealPath(dir, f)).filter((f): f is string => !!f);
     for (const file of files) {
       if (!file.toLowerCase().endsWith(".md")) continue;
       let text = "";
@@ -537,8 +579,8 @@ async function activateModule(file: string, api: ExtensionApi, baseDir: string) 
   const addFiles = (key: "skills" | "prompts") => {
     for (const entry of list(key)) {
       if (!entry || typeof entry !== "object") continue;
-      const file = path.resolve(baseDir, String((entry as { file?: string }).file ?? ""));
-      if (!fs.existsSync(file)) continue;
+      const file = containedRealPath(baseDir, String((entry as { file?: string }).file ?? ""));
+      if (!file) continue;
       const { meta, body } = frontMatter(fs.readFileSync(file, "utf8"));
       if (key === "skills")
         api.registerSkill({
@@ -577,7 +619,7 @@ function runCommand(
     const child = spawn(command, args, {
       cwd,
       shell,
-      env: { ...process.env, npm_config_yes: "true" },
+      env: safeChildEnv({ npm_config_yes: "true" }),
       windowsHide: true,
     });
     let out = "";
@@ -670,8 +712,14 @@ export async function checkoutGit(
   fs.mkdirSync(path.dirname(home), { recursive: true });
   if (!fs.existsSync(path.join(home, ".git"))) {
     fs.rmSync(home, { recursive: true, force: true });
-    const args = ["clone", "--depth", "1"];
-    if (source.ref) args.push("--branch", source.ref);
+    const isRemote = /^(https?|ssh|git):\/\//i.test(source.url) || SCP_GIT.test(source.url);
+    const args = ["-c", "protocol.ext.allow=never"];
+    if (isRemote) args.push("-c", "protocol.file.allow=never");
+    args.push("clone", "--depth", "1");
+    if (source.ref) {
+      if (source.ref.startsWith("-")) throw new WorkspaceError(400, "extension_source_invalid");
+      args.push("--branch", source.ref);
+    }
     args.push("--", source.url, home);
     await runCommand("git", args, root, INSTALL_TIMEOUT_MS);
   }
@@ -698,7 +746,17 @@ function gitHome(root: string, url: string): string {
     .replace(/^[^/@]*@/, "")
     .replace(/^([^/:]+):(?!\d+\/)/, "$1/")
     .replace(/^([^/:]+):(\d+)\//, "$1_$2/");
-  return path.join(root, "git", ...location.split("/").filter((part) => part && part !== "." && part !== ".."));
+  const parts = location
+    .split("/")
+    .map((part) => part.replace(/[^A-Za-z0-9._-]/g, "_"))
+    .filter((part) => part && part !== "." && part !== "..");
+  if (!parts.length) throw new WorkspaceError(400, "extension_source_invalid");
+  const gitRoot = path.resolve(root, "git");
+  const resolved = path.resolve(gitRoot, ...parts);
+  if (!resolved.startsWith(gitRoot + path.sep)) {
+    throw new WorkspaceError(400, "extension_source_invalid");
+  }
+  return resolved;
 }
 
 function npmCommand(): string {

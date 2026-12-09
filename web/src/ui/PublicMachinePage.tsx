@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { apiFetch, type PublicMachineDetail, type UptimeSummary } from "./api";
 import { getToken } from "./auth";
+import { loadSession } from "./session";
 import { daysLeft, fmtTime, formatBps, formatBytes, pct } from "./format";
 import { fractionLevel, meterValue } from "./serverStats";
 import { UsageMeter } from "./UsageMeter";
@@ -18,12 +19,35 @@ export function PublicMachinePage() {
   const [txBps, setTxBps] = useState(0);
   const [uptime, setUptime] = useState<UptimeSummary | null>(null);
   const [uptimeHours, setUptimeHours] = useState(24);
+  const [signedIn, setSignedIn] = useState(() => Boolean(getToken()));
+
+  useEffect(() => {
+    let alive = true;
+    const sync = () => setSignedIn(Boolean(getToken()));
+    window.addEventListener("storage", sync);
+    loadSession({ allowCookieRestore: true, silent: true })
+      .then(() => {
+        if (alive) setSignedIn(true);
+      })
+      .catch((e: any) => {
+        if (alive && (e?.status === 401 || e?.message === "missing_token")) {
+          setSignedIn(Boolean(getToken()));
+        }
+      });
+    return () => {
+      alive = false;
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
 
   useEffect(() => {
     if (!Number.isInteger(machineId) || machineId <= 0) return;
     let alive = true;
+    let loading = false;
     const ac = new AbortController();
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
         const res = await apiFetch<PublicMachineDetail>(`/api/public/machines/${machineId}`, { signal: ac.signal });
         if (!alive) return;
@@ -41,16 +65,25 @@ export function PublicMachinePage() {
           }
         }
       } catch (e: any) {
-        if (!alive) return;
+        if (!alive || ac.signal.aborted) return;
         setError(e?.message ?? "加载失败");
+      } finally {
+        loading = false;
       }
     }
-    load();
-    const t = window.setInterval(load, 5000);
+    void load();
+    const t = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 5000);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       ac.abort();
       window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [machineId]);
 
@@ -115,8 +148,8 @@ export function PublicMachinePage() {
         <Link className="yaws-btn" to="/">
           返回
         </Link>
-        <Link className="yaws-btn" to={getToken() ? "/app" : "/login"}>
-          {getToken() ? "进入后台" : "登录后台"}
+        <Link className="yaws-btn" to={signedIn ? "/app" : "/login"}>
+          {signedIn ? "进入后台" : "登录后台"}
         </Link>
       </div>
 

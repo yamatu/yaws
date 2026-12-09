@@ -20,7 +20,16 @@ const EnvSchema = z.object({
   // Number of reverse proxies in front of the app ("1" for the documented nginx setup,
   // "0" when the port is exposed directly). Controls how X-Forwarded-For is trusted.
   TRUST_PROXY: z.string().default("1"),
+  // Optional canonical public origin (e.g. https://panel.example.com) used when
+  // generating installer URLs instead of trusting Host/X-Forwarded-Host headers.
+  PUBLIC_BASE_URL: z.string().optional(),
+  // Allow disabling the unauthenticated public status page ("0" / "false").
+  PUBLIC_DASHBOARD_ENABLED: z.string().default("1"),
+  // How long 5-minute uptime history is retained (used for SLA charts).
   METRICS_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+  // How long high-frequency raw 5s metric samples are kept (UI only plots the
+  // latest ~300 points; keeping 48h avoids multi-GB SQLite bloat on small VPSs).
+  METRICS_RAW_RETENTION_HOURS: z.coerce.number().int().min(1).max(24 * 365).default(48),
   METRICS_PRUNE_INTERVAL_MIN: z.coerce.number().int().min(1).max(1440).default(10),
   ADMIN_RESTORE_MAX_MB: z.coerce.number().int().min(1).max(102400).default(2048),
   TELEGRAM_BOT_TOKEN: z.string().optional(),

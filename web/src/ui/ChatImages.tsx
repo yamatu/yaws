@@ -8,23 +8,34 @@ import { toBase64 } from "./imageAttach";
 export type ImageRef = { src?: string; id?: string };
 
 // Stored pictures need the auth header, so they are fetched once and shown
-// through object URLs that live as long as the page.
+// through bounded LRU object URLs that revoke old blobs instead of leaking RAM.
+const MAX_IMAGE_CACHE = 64;
 const cache = new Map<string, Promise<string>>();
 
 function serverImage(conversationId: string, id: string): Promise<string> {
   const key = `${conversationId}/${id}`;
   let hit = cache.get(key);
-  if (!hit) {
-    hit = (async () => {
-      const token = getToken();
-      const response = await fetch(`/api/ai/conversations/${conversationId}/images/${id}`, {
-        headers: token ? { authorization: `Bearer ${token}` } : {},
-      });
-      if (!response.ok) throw new Error(`http_${response.status}`);
-      return URL.createObjectURL(await response.blob());
-    })();
-    hit.catch(() => cache.delete(key));
+  if (hit) {
+    // Refresh LRU order.
+    cache.delete(key);
     cache.set(key, hit);
+    return hit;
+  }
+  hit = (async () => {
+    const token = getToken();
+    const response = await fetch(`/api/ai/conversations/${conversationId}/images/${id}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) throw new Error(`http_${response.status}`);
+    return URL.createObjectURL(await response.blob());
+  })();
+  hit.catch(() => cache.delete(key));
+  cache.set(key, hit);
+  while (cache.size > MAX_IMAGE_CACHE) {
+    const oldest = cache.entries().next().value as [string, Promise<string>] | undefined;
+    if (!oldest) break;
+    cache.delete(oldest[0]);
+    void oldest[1].then((url) => URL.revokeObjectURL(url)).catch(() => {});
   }
   return hit;
 }

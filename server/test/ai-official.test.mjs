@@ -8,6 +8,13 @@ import {
   OfficialModels, OfficialCredentials, officialCatalog, officialServiceTier,
   toContext,
 } from "../dist/ai-official.js";
+import {
+  ANTIGRAVITY_API_BASE,
+  createAntigravityProvider,
+  discoverAntigravityModels,
+  discoverAntigravityProject,
+  parseAntigravityCallbackInput,
+} from "../dist/ai-antigravity.js";
 
 const original = builtinProviders().find((item) => item.id === "openai-codex");
 const catalog = officialCatalog().find((item) => item.id === "openai-codex");
@@ -405,5 +412,195 @@ test("the model panel exposes the current pi-ai official models", () => {
   assert.ok(codex.models.some((model) => model.id === "gpt-6-sol"));
   for (const provider of officialCatalog()) {
     assert.ok(provider.models.length > 0, `${provider.id} has no models`);
+  }
+});
+
+test("antigravity login supports OAuth client from env, manual callback paste, loopback callback, and streaming", async () => {
+  const prevId = process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+  const prevSecret = process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+  process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = "fixture-antigravity-client-id";
+  process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = "fixture-antigravity-client-secret";
+  const seenRequests = [];
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target === "https://oauth2.googleapis.com/token") {
+      const form = new URLSearchParams(String(init.body ?? ""));
+      seenRequests.push({ target, grant: form.get("grant_type"), redirectUri: form.get("redirect_uri"), code: form.get("code") });
+      if (form.get("grant_type") === "refresh_token") {
+        return new Response(JSON.stringify({
+          access_token: "ag-refreshed-token",
+          expires_in: 3600,
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        access_token: "ag-access-token",
+        refresh_token: "ag-refresh-token",
+        expires_in: 3600,
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (target.endsWith(":loadCodeAssist")) {
+      return new Response(JSON.stringify({
+        cloudaicompanionProject: { id: "ag-proj-123" },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (target.endsWith(":fetchAvailableModels")) {
+      return new Response(JSON.stringify({
+        models: {
+          "gemini-3-flash": { displayName: "Gemini 3 Flash", supportsImages: true, supportsThinking: true },
+        },
+        agentModelSorts: [{ groups: [{ modelIds: ["gemini-3-flash"] }] }],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (target.includes(":streamGenerateContent")) {
+      seenRequests.push({ target, headers: init.headers, body: JSON.parse(String(init.body)) });
+      if (target.startsWith("https://daily-cloudcode-pa.sandbox.googleapis.com") ||
+        target.startsWith("https://autopush-cloudcode-pa.sandbox.googleapis.com")) {
+        return new Response("not found", { status: 404 });
+      }
+      const sse = [
+        'data: {"response":{"responseId":"resp_1","candidates":[{"content":{"role":"model","parts":[{"text":"思考中","thought":true,"thoughtSignature":"c2lnMQ=="}]}}]}}\n\n',
+        'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_ag_1","name":"run_command","args":{"command":"uptime"}}}]}}]}}\n\n',
+        'data: {"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":8,"thoughtsTokenCount":3,"cachedContentTokenCount":5,"totalTokenCount":28}}}\n\n',
+        "data: [DONE]\n\n",
+      ].join("");
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    throw new Error(`Unexpected fetch URL: ${target}`);
+  };
+
+  // Manual URL paste flow (with port busy / disabled)
+  const provider = createAntigravityProvider({ fetch: mockFetch, callbackPort: -1 });
+  let service;
+  const f = await harness(0, (db, secret) => {
+    service = new OfficialModels(db, secret, [provider]);
+    return service;
+  });
+  try {
+    const start = await fetch(`${f.url}/api/ai/official/login`, {
+      method: "POST", headers: auth(f.token),
+      body: JSON.stringify({ provider: "antigravity" }),
+    });
+    assert.equal(start.status, 200);
+    const { loginId } = await start.json();
+    let status;
+    for (let i = 0; i < 30; i++) {
+      status = await (await fetch(`${f.url}/api/ai/official/login/${loginId}`,
+        { headers: auth(f.token) })).json();
+      if (status.event?.type === "prompt" && status.authEvent?.url) break;
+      await wait();
+    }
+    assert.equal(status.event?.type, "prompt");
+    const authUrl = new URL(status.authEvent.url);
+    assert.equal(authUrl.origin, "https://accounts.google.com");
+    assert.equal(authUrl.pathname, "/o/oauth2/v2/auth");
+    assert.ok(authUrl.searchParams.get("client_id"));
+    assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
+    assert.ok(authUrl.searchParams.get("scope").includes("aicode"));
+    assert.ok(authUrl.searchParams.get("scope").includes("openid"));
+    const redirectUri = authUrl.searchParams.get("redirect_uri");
+    assert.match(redirectUri, /^http:\/\/localhost:\d+\/oauth-callback$/);
+    const state = authUrl.searchParams.get("state");
+    assert.ok(state);
+
+    const callbackUrl = `${redirectUri}?state=${encodeURIComponent(state)}&code=4%2F0A_test_code`;
+    assert.equal((await fetch(`${f.url}/api/ai/official/login/${loginId}/answer`, {
+      method: "POST", headers: auth(f.token),
+      body: JSON.stringify({ value: callbackUrl }),
+    })).status, 200);
+    for (let i = 0; i < 30; i++) {
+      status = await (await fetch(`${f.url}/api/ai/official/login/${loginId}`,
+        { headers: auth(f.token) })).json();
+      if (status.status === "done") break;
+      await wait();
+    }
+    assert.equal(status.status, "done");
+    const savedCred = await service.credentials.read("antigravity");
+    assert.equal(savedCred.access, "ag-access-token");
+    assert.equal(savedCred.project, "ag-proj-123");
+    assert.equal(savedCred.authVersion, 2);
+    assert.equal(seenRequests[0].code, "4/0A_test_code");
+
+    // Loopback callback flow (port 0 binds an ephemeral free port automatically)
+    const loopbackProvider = createAntigravityProvider({ fetch: mockFetch, callbackPort: 0 });
+    const f2 = await harness(0, (db, secret) => new OfficialModels(db, secret, [loopbackProvider]));
+    try {
+      const start2 = await fetch(`${f2.url}/api/ai/official/login`, {
+        method: "POST", headers: auth(f2.token),
+        body: JSON.stringify({ provider: "antigravity" }),
+      });
+      const { loginId: loginId2 } = await start2.json();
+      let status2;
+      for (let i = 0; i < 30; i++) {
+        status2 = await (await fetch(`${f2.url}/api/ai/official/login/${loginId2}`,
+          { headers: auth(f2.token) })).json();
+        if (status2.authEvent?.url) break;
+        await wait();
+      }
+      const authUrl2 = new URL(status2.authEvent.url);
+      const cbRedirect = authUrl2.searchParams.get("redirect_uri");
+      const cbState = authUrl2.searchParams.get("state");
+      const cbRes = await fetch(`${cbRedirect}?state=${encodeURIComponent(cbState)}&code=loopback-code`);
+      assert.equal(cbRes.status, 200);
+      assert.match(await cbRes.text(), /Authentication successful/);
+      for (let i = 0; i < 30; i++) {
+        status2 = await (await fetch(`${f2.url}/api/ai/official/login/${loginId2}`,
+          { headers: auth(f2.token) })).json();
+        if (status2.status === "done") break;
+        await wait();
+      }
+      assert.equal(status2.status, "done");
+    } finally { await f2.close(); }
+
+    // Streaming with endpoint fallback + tool declaration conversion
+    const turn = await service.stream({
+      officialProvider: "antigravity",
+      baseUrl: ANTIGRAVITY_API_BASE,
+      model: "gemini-3-flash",
+      apiKey: "",
+      protocol: "chat",
+      reasoning: "low",
+      allowPrivate: false,
+    }, {
+      messages: [
+        { role: "system", content: "Inspect server" },
+        { role: "user", content: "check uptime" },
+      ],
+      tools: [{
+        type: "function",
+        function: {
+          name: "run_command",
+          description: "Run command",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+        },
+      }],
+    }, new AbortController().signal, () => {});
+    assert.equal(turn.toolCalls.length, 1);
+    assert.equal(turn.toolCalls[0].name, "run_command");
+    assert.equal(turn.usage.cachedTokens, 5);
+    const streamReq = seenRequests.find((item) => item.target.includes("daily-cloudcode-pa.googleapis.com"));
+    assert.ok(streamReq, "should use the daily Code Assist endpoint");
+    assert.equal(streamReq.body.project, "ag-proj-123");
+    assert.equal(streamReq.body.request.tools[0].functionDeclarations[0].name, "run_command");
+    assert.equal("x-yaws-antigravity-project" in streamReq.headers, false);
+
+    // Project discovery fallback & callback parser checks
+    const fallbackProject = await discoverAntigravityProject("tok", undefined, async () => new Response("{}", { status: 200 }));
+    assert.equal(fallbackProject, "rising-fact-p41fc");
+    assert.equal(
+      parseAntigravityCallbackInput("http://127.0.0.1:51121/oauth-callback?state=st1&code=cd1", "st1", "http://localhost:51121/oauth-callback"),
+      "cd1",
+    );
+    assert.equal(
+      parseAntigravityCallbackInput("localhost:51121/oauth-callback?code=cd2&state=st2", "st2", "http://localhost:51121/oauth-callback"),
+      "cd2",
+    );
+    const discovered = await discoverAntigravityModels("tok", undefined, "ag-proj-123", mockFetch);
+    assert.deepEqual(discovered, [{ id: "gemini-3-flash", name: "Gemini 3 Flash" }]);
+  } finally {
+    if (prevId === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+    else process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = prevId;
+    if (prevSecret === undefined) delete process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+    else process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = prevSecret;
+    await f.close();
   }
 });

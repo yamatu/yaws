@@ -5,11 +5,12 @@ export type SlashCommand = {
   packageName?: string;
 };
 
-export type BuiltinCommand = "new" | "settings" | "stop";
+export type BuiltinCommand = "new" | "compact" | "settings" | "stop";
 
 /** Handled in the browser; never sent to the model. */
 export const BUILTIN_COMMANDS: Array<SlashCommand & { name: BuiltinCommand }> = [
   { name: "new", description: "开始新对话", source: "builtin" },
+  { name: "compact", description: "压缩较早历史释放上下文", source: "builtin" },
   { name: "stop", description: "停止正在运行的这一轮", source: "builtin" },
   { name: "settings", description: "打开 AI 设置", source: "builtin" },
 ];

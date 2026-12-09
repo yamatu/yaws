@@ -4,7 +4,7 @@ import { openDb } from "../src/db.js";
 import { normalizeTarget, createPingService } from "../src/ping.js";
 import { pingSeries } from "../src/ping-series.js";
 import { currentUser } from "../src/http.js";
-import { signToken } from "../src/auth.js";
+import { signToken, needsRenewal } from "../src/auth.js";
 import { publicAddress, secretPath } from "../src/ai.js";
 import {
   backupsToPrune,
@@ -86,10 +86,21 @@ test("session version and current role are checked", () => {
     "INSERT INTO users(username,password_hash,role,created_at) VALUES ('a','hash','admin',0)",
   ).run();
   const token = signToken(
-    { id: 1, username: "a", role: "admin", version: 0 },
+    { id: 1, username: "a", role: "admin", version: 0, persist: true },
     "test-secret-123456789",
   );
-  assert.equal(currentUser(db, token, "test-secret-123456789").role, "admin");
+  const verified = currentUser(db, token, "test-secret-123456789");
+  assert.equal(verified.role, "admin");
+  assert.equal(verified.persist, true);
+  assert.equal(typeof verified.exp, "number");
+  assert.equal(needsRenewal(verified.exp), false);
+  // Short-lived token should trigger sliding renewal via currentUser().exp
+  const expiring = signToken(
+    { id: 1, username: "a", role: "admin", version: 0, persist: true },
+    "test-secret-123456789",
+    3600,
+  );
+  assert.equal(needsRenewal(currentUser(db, expiring, "test-secret-123456789").exp), true);
   db.prepare("UPDATE users SET role='viewer'").run();
   assert.equal(currentUser(db, token, "test-secret-123456789").role, "viewer");
   db.prepare("UPDATE users SET auth_version=1").run();
@@ -397,4 +408,35 @@ test("public endpoint caches expire and stay bounded", async () => {
   expiring.set("k", 1);
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(expiring.get("k"), undefined);
+});
+
+test("uptime_buckets_5m preserves historical uptime after raw metrics are pruned", () => {
+  const db = openDb(":memory:");
+  try {
+    db.prepare(
+      "INSERT INTO machines(id,name,agent_key_hash,created_at,updated_at) VALUES (1,'one','hash',0,0)",
+    ).run();
+    const now = Date.UTC(2026, 0, 10, 12, 0, 0);
+    const insert = db.prepare(
+      `INSERT INTO metrics(machine_id,at,cpu_usage,mem_used,mem_total,disk_used,disk_total)
+       VALUES (1,?,10,1,2,1,2)`,
+    );
+    // Insert samples 72h ago (will be pruned from raw metrics) and 5m ago.
+    for (let h = 72; h >= 1; h--) {
+      insert.run(now - h * 3600_000 + 60_000);
+    }
+    insert.run(now - 60_000);
+
+    // Prune raw metrics older than 48h — trigger-populated uptime_buckets_5m survives!
+    db.prepare("DELETE FROM metrics WHERE at < ?").run(now - 48 * 3600_000);
+    const rawCount = (db.prepare("SELECT COUNT(*) as c FROM metrics").get() as { c: number }).c;
+    const rollupCount = (db.prepare("SELECT COUNT(*) as c FROM uptime_buckets_5m").get() as { c: number }).c;
+    assert.ok(rawCount < 55);
+    assert.ok(rollupCount >= 72);
+
+    const res = computeUptimeBuckets(db, { machineId: 1, hours: 72, bucketMin: 60, offlineAfterMin: 60 }, now);
+    assert.ok(res.counts.up >= 70, `expected >=70 up buckets from rollup, got ${res.counts.up}`);
+  } finally {
+    db.close();
+  }
 });

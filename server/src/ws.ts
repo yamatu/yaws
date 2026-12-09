@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import WebSocket, { WebSocketServer } from "ws";
 import { z } from "zod";
 import { memo, type Db } from "./db.js";
-import { verifyAgentKey, verifyToken } from "./auth.js";
+import { verifyAgentKey, type JwtUser } from "./auth.js";
 import { currentUser } from "./http.js";
 import { terminalSocket, type TerminalSession } from "./ssh-terminal.js";
 import { randomUUID } from "node:crypto";
@@ -21,9 +21,57 @@ type AgentClient = {
   capabilities: string[];
 };
 
+type PendingMetricWrite = {
+  machineId: number;
+  at: number;
+  cpuUsage: number;
+  memUsed: number;
+  memTotal: number;
+  diskUsed: number;
+  diskTotal: number;
+  netRx: number;
+  netTx: number;
+  tcpConn: number;
+  udpConn: number;
+  l1: number;
+  l5: number;
+  l15: number;
+  hasNet: boolean;
+};
+
+type AuthedUpgradeRequest = IncomingMessage & {
+  __yawsUser?: JwtUser;
+  __yawsToken?: string;
+};
+
 function browserToken(req: IncomingMessage) {
   const protocol = req.headers["sec-websocket-protocol"]?.split(",").map((p) => p.trim()).find((p) => p.startsWith("bearer."));
   return protocol?.slice(7) ?? "";
+}
+
+function remoteIp(req: IncomingMessage): string {
+  return req.socket?.remoteAddress ?? "unknown";
+}
+
+function isOriginAllowed(req: IncomingMessage, corsOrigin?: string): boolean {
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin || !host) return false;
+  if (corsOrigin && origin === corsOrigin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.host !== host) return false;
+    // Match scheme when forwarded/encrypted info is present to prevent
+    // http:// downgrade origins on an https:// deployment.
+    const xfProto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
+    const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    if (xfProto === "https" || encrypted) {
+      return parsed.protocol === "https:";
+    }
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export function attachWebSockets(opts: {
@@ -38,10 +86,124 @@ export function attachWebSockets(opts: {
   const uiClients = new Set<UiClient>();
   const agents = new Map<number, AgentClient>();
   const sshSessions = new Map<string, TerminalSession>();
-  const browserUsers = new Map<WebSocket, number>();
+  const browserUsers = new Map<WebSocket, { id: number; version: number }>();
   const browserTokens = new Map<WebSocket, string>();
+  let pendingAgentHandshakes = 0;
+  const MAX_PENDING_AGENT_HANDSHAKES = 200;
+  const MAX_TOTAL_CLIENTS = 1000;
+  const agentAuthFailures = new Map<string, { count: number; resetAt: number }>();
+
+  function isAgentIpBlocked(ip: string, now: number): boolean {
+    const rec = agentAuthFailures.get(ip);
+    if (!rec) return false;
+    if (now >= rec.resetAt) {
+      agentAuthFailures.delete(ip);
+      return false;
+    }
+    return rec.count >= 30;
+  }
+
+  function recordAgentAuthFailure(ip: string, now: number) {
+    if (agentAuthFailures.size > 2000) agentAuthFailures.clear();
+    const rec = agentAuthFailures.get(ip);
+    if (!rec || now >= rec.resetAt) {
+      agentAuthFailures.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
+    } else {
+      rec.count += 1;
+    }
+  }
+
   opts.db.prepare("UPDATE ssh_sessions SET ended_at = ?, status = 'closed', reason = 'server_restarted' WHERE ended_at IS NULL").run(Date.now());
   const pendingPings = new Map<string, { ws: WebSocket; finish: (result: PingResult) => void }>();
+
+  // Batch incoming agent metrics into a single SQLite transaction every 1s
+  // instead of 4 autocommit transactions per sample (~20x lower WAL write rate).
+  const metricQueue: PendingMetricWrite[] = [];
+  const lastTouchWrite = new Map<number, number>();
+  let flushTimer: NodeJS.Timeout | null = null;
+
+  const flushBatchTx = opts.db.transaction((batch: PendingMetricWrite[]) => {
+    const touchStmt = memo(
+      opts.db,
+      "UPDATE machines SET last_seen_at = ?, online = 1 WHERE id = ? AND deleted_at IS NULL",
+    );
+    const insertMetricStmt = memo(
+      opts.db,
+      `INSERT INTO metrics (
+         machine_id, at,
+         cpu_usage, mem_used, mem_total, disk_used, disk_total,
+         net_rx_bytes, net_tx_bytes,
+         tcp_conn, udp_conn,
+         load_1, load_5, load_15
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const existsStmt = memo(
+      opts.db,
+      "SELECT 1 as ok FROM machines WHERE id = ? AND deleted_at IS NULL",
+    );
+
+    const touchedNow = new Map<number, number>();
+    for (const item of batch) {
+      const prevTouch = lastTouchWrite.get(item.machineId) ?? 0;
+      if (item.at - prevTouch >= 15_000) {
+        const res = touchStmt.run(item.at, item.machineId);
+        if (res.changes === 0) continue;
+        touchedNow.set(item.machineId, item.at);
+      } else {
+        if (!existsStmt.get(item.machineId)) continue;
+      }
+      insertMetricStmt.run(
+        item.machineId,
+        item.at,
+        item.cpuUsage,
+        item.memUsed,
+        item.memTotal,
+        item.diskUsed,
+        item.diskTotal,
+        item.netRx,
+        item.netTx,
+        item.tcpConn,
+        item.udpConn,
+        item.l1,
+        item.l5,
+        item.l15,
+      );
+      if (item.hasNet) {
+        updateBillingMonthTraffic(opts.db, item.machineId, item.at, item.netRx, item.netTx);
+      }
+    }
+    for (const [id, at] of touchedNow) lastTouchWrite.set(id, at);
+  });
+
+  function flushMetrics() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!metricQueue.length || !opts.db.open) {
+      metricQueue.length = 0;
+      return;
+    }
+    const batch = metricQueue.splice(0, metricQueue.length);
+    try {
+      flushBatchTx(batch);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("[ws] batched metric flush failed", e);
+    }
+  }
+
+  function scheduleMetricFlush() {
+    if (metricQueue.length >= 64) {
+      flushMetrics();
+      return;
+    }
+    if (flushTimer) return;
+    flushTimer = setTimeout(flushMetrics, 1000);
+    flushTimer.unref();
+  }
+
   // Password/HMAC verification is expensive (bcrypt fallback for legacy agent keys), so the
   // number of concurrent agent handshakes is bounded. Connections beyond the cap are told to
   // back off instead of queueing unbounded CPU work.
@@ -65,41 +227,42 @@ export function attachWebSockets(opts: {
     });
   }
 
-  opts.server.on("upgrade", (req, socket, head) => {
+  opts.server.on("upgrade", (req: AuthedUpgradeRequest, socket, head) => {
     if (!opts.db.open) { socket.destroy(); return; }
     let url: URL;
     try { url = new URL(req.url ?? "/", `http://${req.headers.host}`); } catch { socket.destroy(); return; }
-    if (wss.clients.size >= 1000) { socket.destroy(); return; }
     if (url.pathname !== "/ws/ui" && url.pathname !== "/ws/agent" && url.pathname !== "/ws/ssh") {
       socket.destroy();
       return;
     }
 
-    // Hard reject before WebSocket upgrade for security.
-    // This ensures unauthenticated clients can't even establish a WS connection.
-    if (url.pathname === "/ws/ui" || url.pathname === "/ws/ssh") {
+    // Separate slot caps so unauthenticated /ws/agent connection floods can never
+    // lock administrators out of /ws/ui or /ws/ssh.
+    if (url.pathname === "/ws/agent") {
+      if (pendingAgentHandshakes >= MAX_PENDING_AGENT_HANDSHAKES || wss.clients.size >= MAX_TOTAL_CLIENTS) {
+        socket.destroy();
+        return;
+      }
+      if (isAgentIpBlocked(remoteIp(req), Date.now())) {
+        socket.destroy();
+        return;
+      }
+    } else {
+      if (wss.clients.size >= MAX_TOTAL_CLIENTS + 100) { socket.destroy(); return; }
       const token = browserToken(req);
-      const origin = req.headers.origin;
-      let originOk = false;
-      try { originOk = !!origin && (new URL(origin).host === req.headers.host || origin === opts.corsOrigin); } catch { originOk = false; }
-      if (!originOk) { socket.destroy(); return; }
+      if (!isOriginAllowed(req, opts.corsOrigin)) { socket.destroy(); return; }
       if (!token) {
         socket.destroy();
         return;
       }
       try {
         const user = currentUser(opts.db, token, opts.jwtSecret);
-        const row = opts.db
-          .prepare("SELECT id, role FROM users WHERE id = ?")
-          .get(user.id) as { id: number; role: string } | undefined;
-        if (!row) {
+        if (user.role !== "admin") {
           socket.destroy();
           return;
         }
-        if (url.pathname === "/ws/ssh" && row.role !== "admin") {
-          socket.destroy();
-          return;
-        }
+        req.__yawsUser = user;
+        req.__yawsToken = token;
       } catch {
         socket.destroy();
         return;
@@ -107,32 +270,40 @@ export function attachWebSockets(opts: {
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      if (url.pathname !== "/ws/agent") { browserUsers.set(ws, currentUser(opts.db, browserToken(req), opts.jwtSecret).id); browserTokens.set(ws, browserToken(req)); }
+      if (url.pathname !== "/ws/agent") {
+        const user = req.__yawsUser;
+        const token = req.__yawsToken;
+        if (!user || !token) {
+          ws.close(1008, "invalid_token");
+          return;
+        }
+        browserUsers.set(ws, { id: user.id, version: user.version ?? 0 });
+        browserTokens.set(ws, token);
+      }
       ws.once("close", () => { browserUsers.delete(ws); browserTokens.delete(ws); });
       ws.on("error", () => ws.terminate());
       wss.emit("connection", ws, req);
     });
   });
 
-  wss.on("connection", (ws, req: IncomingMessage) => {
+  wss.on("connection", (ws, req: AuthedUpgradeRequest) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
-    if (url.pathname === "/ws/ui") handleUi(ws, req, url);
-    else if (url.pathname === "/ws/agent") handleAgent(ws, req, url);
-    else handleSsh(ws, req, url);
+    if (url.pathname === "/ws/ui") handleUi(ws, req);
+    else if (url.pathname === "/ws/agent") handleAgent(ws, req);
+    else handleSsh(ws, req);
   });
 
-  function handleSsh(ws: WebSocket, req: IncomingMessage, _url: URL) {
-    try { terminalSocket(ws, opts.db, opts.agentKeySecret, currentUser(opts.db, browserToken(req), opts.jwtSecret), sshSessions); }
+  function handleSsh(ws: WebSocket, req: AuthedUpgradeRequest) {
+    const user = req.__yawsUser;
+    if (!user) { ws.close(1008, "invalid_token"); return; }
+    try { terminalSocket(ws, opts.db, opts.agentKeySecret, user, sshSessions); }
     catch { ws.close(1008, "invalid_token"); }
   }
 
-  function handleUi(ws: WebSocket, _req: IncomingMessage, url: URL) {
-    const token = browserToken(_req);
-    let user: ReturnType<typeof verifyToken>;
-    try {
-      user = currentUser(opts.db, token, opts.jwtSecret);
-    } catch {
-      ws.close(1008, "invalid token");
+  function handleUi(ws: WebSocket, req: AuthedUpgradeRequest) {
+    const user = req.__yawsUser;
+    if (!user) {
+      ws.close(1008, "invalid_token");
       return;
     }
 
@@ -155,10 +326,19 @@ export function attachWebSockets(opts: {
     ws.send(JSON.stringify({ type: "hello", userId: user.id }));
   }
 
-  function handleAgent(ws: WebSocket, _req: IncomingMessage, _url: URL) {
+  function handleAgent(ws: WebSocket, req: IncomingMessage) {
     let machineId: number | null = null;
     let authenticating = false;
     let lastMetricAt = 0;
+    const ip = remoteIp(req);
+    pendingAgentHandshakes += 1;
+    let handshakeDone = false;
+    const finishHandshakeSlot = () => {
+      if (handshakeDone) return;
+      handshakeDone = true;
+      pendingAgentHandshakes = Math.max(0, pendingAgentHandshakes - 1);
+    };
+
     const authTimeout = setTimeout(() => {
       if (machineId == null) ws.close(1008, "hello timeout");
     }, 10_000);
@@ -172,13 +352,21 @@ export function attachWebSockets(opts: {
             ws.close(1008, "duplicate hello");
             return;
           }
+          const now = Date.now();
+          if (isAgentIpBlocked(ip, now)) {
+            ws.send(JSON.stringify({ type: "error", error: "auth_failed" }));
+            ws.close(1008, "auth_failed");
+            return;
+          }
           authenticating = true;
-          const row = opts.db
-            .prepare("SELECT id, agent_key_hash, interval_sec FROM machines WHERE id = ? AND deleted_at IS NULL")
-            .get(msg.machineId) as { id: number; agent_key_hash: string; interval_sec: number } | undefined;
+          const row = memo(
+            opts.db,
+            "SELECT id, agent_key_hash, interval_sec FROM machines WHERE id = ? AND deleted_at IS NULL",
+          ).get(msg.machineId) as { id: number; agent_key_hash: string; interval_sec: number } | undefined;
           if (!row) {
-            ws.send(JSON.stringify({ type: "error", error: "unknown_machine" }));
-            ws.close(1008, "unknown machine");
+            recordAgentAuthFailure(ip, now);
+            ws.send(JSON.stringify({ type: "error", error: "auth_failed" }));
+            ws.close(1008, "auth_failed");
             return;
           }
           if (keyChecks >= MAX_CONCURRENT_KEY_CHECKS) {
@@ -203,41 +391,43 @@ export function attachWebSockets(opts: {
           }
           if (ws.readyState !== WebSocket.OPEN) return;
           if (!keyOk) {
-            ws.send(JSON.stringify({ type: "error", error: "bad_key" }));
-            ws.close(1008, "bad key");
+            recordAgentAuthFailure(ip, Date.now());
+            ws.send(JSON.stringify({ type: "error", error: "auth_failed" }));
+            ws.close(1008, "auth_failed");
             return;
           }
 
           const connectedAt = Date.now();
-          opts.db
-            .prepare(
-              `UPDATE machines
-               SET online = 1,
-                   last_seen_at = ?,
-                   hostname = COALESCE(NULLIF(?, ''), hostname),
-                   os_name = COALESCE(NULLIF(?, ''), os_name),
-                   os_version = COALESCE(NULLIF(?, ''), os_version),
-                   arch = COALESCE(NULLIF(?, ''), arch),
-                   kernel_version = COALESCE(NULLIF(?, ''), kernel_version),
-                   cpu_model = COALESCE(NULLIF(?, ''), cpu_model),
-                   cpu_cores = COALESCE(?, cpu_cores)
-               WHERE id = ? AND deleted_at IS NULL`
-            )
-            .run(
-              connectedAt,
-              msg.hostname ?? "",
-              msg.osName ?? "",
-              msg.osVersion ?? "",
-              msg.arch ?? "",
-              msg.kernelVersion ?? "",
-              msg.cpuModel ?? "",
-              msg.cpuCores ?? null,
-              row.id
-            );
+          memo(
+            opts.db,
+            `UPDATE machines
+             SET online = 1,
+                 last_seen_at = ?,
+                 hostname = COALESCE(NULLIF(?, ''), hostname),
+                 os_name = COALESCE(NULLIF(?, ''), os_name),
+                 os_version = COALESCE(NULLIF(?, ''), os_version),
+                 arch = COALESCE(NULLIF(?, ''), arch),
+                 kernel_version = COALESCE(NULLIF(?, ''), kernel_version),
+                 cpu_model = COALESCE(NULLIF(?, ''), cpu_model),
+                 cpu_cores = COALESCE(?, cpu_cores)
+             WHERE id = ? AND deleted_at IS NULL`
+          ).run(
+            connectedAt,
+            msg.hostname ?? "",
+            msg.osName ?? "",
+            msg.osVersion ?? "",
+            msg.arch ?? "",
+            msg.kernelVersion ?? "",
+            msg.cpuModel ?? "",
+            msg.cpuCores ?? null,
+            row.id
+          );
+          lastTouchWrite.set(row.id, connectedAt);
 
           machineId = row.id;
           authenticating = false;
           clearTimeout(authTimeout);
+          finishHandshakeSlot();
           const previous = agents.get(machineId);
           agents.set(machineId, { ws, machineId, capabilities: msg.capabilities ?? [] });
           if (previous && previous.ws !== ws) previous.ws.close(1000, "replaced");
@@ -277,57 +467,46 @@ export function attachWebSockets(opts: {
           const l1 = msg.load?.l1 ?? 0;
           const l5 = msg.load?.l5 ?? 0;
           const l15 = msg.load?.l15 ?? 0;
-          const touch = memo(opts.db,
-            "UPDATE machines SET last_seen_at = ?, online = 1 WHERE id = ? AND deleted_at IS NULL"
-          ).run(at, machineId);
-          if (touch.changes === 0) {
-            ws.close(1008, "unknown machine");
-            return;
-          }
 
-          memo(opts.db,
-            `INSERT INTO metrics (
-                 machine_id, at,
-                 cpu_usage, mem_used, mem_total, disk_used, disk_total,
-                 net_rx_bytes, net_tx_bytes,
-                 tcp_conn, udp_conn,
-                 load_1, load_5, load_15
-                )
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-            .run(
-              machineId,
-              at,
-              msg.cpu.usage,
-              msg.mem.used,
-              msg.mem.total,
-              msg.disk.used,
-              msg.disk.total,
-              netRx,
-              netTx,
-              tcpConn,
-              udpConn,
-              l1,
-              l5,
-              l15
-            );
-
-          const monthTraffic = msg.net ? updateBillingMonthTraffic(opts.db, machineId, at, netRx, netTx) : null;
-
-          broadcastUi({
-            type: "metrics",
+          metricQueue.push({
             machineId,
-            metric: {
-              at,
-              cpu: msg.cpu,
-              mem: msg.mem,
-              disk: msg.disk,
-              net: msg.net,
-              conn: msg.conn,
-              load: msg.load,
-            },
-            ...(monthTraffic ? { monthTraffic } : {}),
+            at,
+            cpuUsage: msg.cpu.usage,
+            memUsed: msg.mem.used,
+            memTotal: msg.mem.total,
+            diskUsed: msg.disk.used,
+            diskTotal: msg.disk.total,
+            netRx,
+            netTx,
+            tcpConn,
+            udpConn,
+            l1,
+            l5,
+            l15,
+            hasNet: Boolean(msg.net),
           });
+          scheduleMetricFlush();
+
+          // Only compute billing traffic preview for live UI when someone is watching.
+          if (uiClients.size > 0) {
+            const monthTraffic = msg.net
+              ? previewBillingMonthTraffic(opts.db, machineId, at, netRx, netTx)
+              : null;
+            broadcastUi({
+              type: "metrics",
+              machineId,
+              metric: {
+                at,
+                cpu: msg.cpu,
+                mem: msg.mem,
+                disk: msg.disk,
+                net: msg.net,
+                conn: msg.conn,
+                load: msg.load,
+              },
+              ...(monthTraffic ? { monthTraffic } : {}),
+            });
+          }
         }
       } catch {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "error", error: "bad_message" }));
@@ -336,11 +515,13 @@ export function attachWebSockets(opts: {
 
     ws.on("close", () => {
       clearTimeout(authTimeout);
+      finishHandshakeSlot();
       for (const pending of pendingPings.values()) if (pending.ws === ws) pending.finish({ at: Date.now(), latencyMs: null, error: "agent_offline" });
       if (machineId == null) return;
       const agent = agents.get(machineId);
       if (agent?.ws !== ws) return;
       agents.delete(machineId);
+      lastTouchWrite.delete(machineId);
       if (!opts.db.open) return;
       memo(opts.db, "UPDATE machines SET online = 0 WHERE id = ? AND deleted_at IS NULL").run(machineId);
       broadcastUi({ type: "machine_status", machineId, online: false, lastSeenAt: Date.now() });
@@ -348,6 +529,7 @@ export function attachWebSockets(opts: {
   }
 
   function broadcastUi(message: unknown) {
+    if (uiClients.size === 0) return;
     const payload = JSON.stringify(message);
     for (const client of uiClients) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
@@ -361,7 +543,11 @@ export function attachWebSockets(opts: {
   }
 
   function closeAgent(machineId: number, code = 1001, reason = "machine_deleted") {
-    for (const session of sshSessions.values()) if (session.machineId === machineId) session.close(reason);
+    for (const session of sshSessions.values()) {
+      if (session.machineId === machineId || session.viaIds?.includes(machineId)) {
+        session.close(reason);
+      }
+    }
     const agent = agents.get(machineId);
     if (!agent) return;
     try {
@@ -380,43 +566,113 @@ export function attachWebSockets(opts: {
 
   function closeUser(userId: number) {
     for (const session of sshSessions.values()) if (session.userId === userId) session.close("credentials_changed");
-    for (const [ws, id] of browserUsers) if (id === userId) ws.close(1008, "credentials_changed");
+    for (const [ws, info] of browserUsers) if (info.id === userId) ws.close(1008, "credentials_changed");
   }
+
+  function activeSessionCounts(): Map<number, number> {
+    const counts = new Map<number, number>();
+    for (const session of sshSessions.values()) {
+      counts.set(session.machineId, (counts.get(session.machineId) ?? 0) + 1);
+    }
+    return counts;
+  }
+
   const alive = new WeakSet<WebSocket>();
   wss.on("connection", (ws) => { alive.add(ws); ws.on("pong", () => alive.add(ws)); });
-  const heartbeat = setInterval(() => { for (const ws of wss.clients) {
-    if (!opts.db.open) { ws.terminate(); continue; }
-    const token = browserTokens.get(ws);
-    if (token) { try { const user = currentUser(opts.db, token, opts.jwtSecret); if (user.role !== "admin") throw new Error("forbidden"); } catch { ws.close(1008, "invalid_token"); continue; } }
-    if (!alive.has(ws)) { ws.terminate(); continue; } alive.delete(ws); ws.ping();
-  } }, 30000);
+  const heartbeat = setInterval(() => {
+    const checkUserStmt = opts.db.open
+      ? memo(opts.db, "SELECT id, role, auth_version as version FROM users WHERE id = ?")
+      : null;
+    for (const ws of wss.clients) {
+      if (!opts.db.open || !checkUserStmt) { ws.terminate(); continue; }
+      const info = browserUsers.get(ws);
+      if (info) {
+        // Verify user still exists, is admin, and auth_version hasn't been revoked.
+        // Avoids killing active WebSSH terminals just because the original JWT
+        // was superseded by sliding renewal.
+        const row = checkUserStmt.get(info.id) as { id: number; role: string; version: number } | undefined;
+        if (!row || row.role !== "admin" || row.version !== info.version) {
+          ws.close(1008, "invalid_token");
+          continue;
+        }
+      }
+      if (!alive.has(ws)) { ws.terminate(); continue; }
+      alive.delete(ws);
+      ws.ping();
+    }
+  }, 30000);
   heartbeat.unref();
-  opts.server.on("close", () => { clearInterval(heartbeat); for (const ws of wss.clients) ws.terminate(); wss.close(); });
+  opts.server.on("close", () => {
+    clearInterval(heartbeat);
+    flushMetrics();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+  });
   function pingCapability(machineId: number): "ready" | "offline" | "upgrade_required" {
     const agent = agents.get(machineId);
     if (!agent || agent.ws.readyState !== WebSocket.OPEN) return "offline";
     return agent.capabilities.includes("ping-v1") ? "ready" : "upgrade_required";
   }
-  return { closeAgent, closeSshSession, probeMachine, closeUser, pingCapability };
+  return { closeAgent, closeSshSession, probeMachine, closeUser, pingCapability, flushMetrics, activeSessionCounts };
+}
+
+function previewBillingMonthTraffic(db: Db, machineId: number, at: number, netRx: number, netTx: number) {
+  const state = memo(
+    db,
+    `SELECT
+       anchor_day as anchorDay,
+       period_key as periodKey,
+       start_at as startAt,
+       end_at as endAt,
+       last_at as lastAt,
+       last_rx_bytes as lastRx,
+       last_tx_bytes as lastTx,
+       usage_rx_bytes as usageRx,
+       usage_tx_bytes as usageTx
+     FROM traffic_cycles_state WHERE machine_id = ?`,
+  ).get(machineId) as
+    | {
+        anchorDay: number;
+        periodKey: string;
+        startAt: number;
+        endAt: number;
+        lastAt: number;
+        lastRx: number;
+        lastTx: number;
+        usageRx: number;
+        usageTx: number;
+      }
+    | undefined;
+  if (!state) return null;
+  const bounds = billingMonthBoundsUtc(at, state.anchorDay || 1);
+  if (state.periodKey !== bounds.periodKey) {
+    return { month: bounds.periodKey, startAt: bounds.startAt, endAt: bounds.endAt, rxBytes: 0, txBytes: 0, updatedAt: at };
+  }
+  let usageRx = state.usageRx;
+  let usageTx = state.usageTx;
+  if (at >= state.lastAt) {
+    usageRx += netRx >= state.lastRx ? netRx - state.lastRx : netRx;
+    usageTx += netTx >= state.lastTx ? netTx - state.lastTx : netTx;
+  }
+  return { month: state.periodKey, startAt: state.startAt, endAt: state.endAt, rxBytes: usageRx, txBytes: usageTx, updatedAt: at };
 }
 
 function updateBillingMonthTraffic(db: Db, machineId: number, at: number, netRx: number, netTx: number) {
   const now = Date.now();
-  const state = db
-    .prepare(
-      `SELECT
-         anchor_day as anchorDay,
-         period_key as periodKey,
-         start_at as startAt,
-         end_at as endAt,
-         last_at as lastAt,
-         last_rx_bytes as lastRx,
-         last_tx_bytes as lastTx,
-         usage_rx_bytes as usageRx,
-         usage_tx_bytes as usageTx
-       FROM traffic_cycles_state WHERE machine_id = ?`
-    )
-    .get(machineId) as
+  const state = memo(
+    db,
+    `SELECT
+       anchor_day as anchorDay,
+       period_key as periodKey,
+       start_at as startAt,
+       end_at as endAt,
+       last_at as lastAt,
+       last_rx_bytes as lastRx,
+       last_tx_bytes as lastTx,
+       usage_rx_bytes as usageRx,
+       usage_tx_bytes as usageTx
+     FROM traffic_cycles_state WHERE machine_id = ?`,
+  ).get(machineId) as
     | {
         anchorDay: number;
         periodKey: string;
@@ -432,9 +688,10 @@ function updateBillingMonthTraffic(db: Db, machineId: number, at: number, netRx:
 
   let anchorDay = state?.anchorDay ?? 0;
   if (!anchorDay) {
-    const row = db
-      .prepare("SELECT billing_anchor_day as anchorDay FROM machines WHERE id = ? AND deleted_at IS NULL")
-      .get(machineId) as { anchorDay: number } | undefined;
+    const row = memo(
+      db,
+      "SELECT billing_anchor_day as anchorDay FROM machines WHERE id = ? AND deleted_at IS NULL",
+    ).get(machineId) as { anchorDay: number } | undefined;
     anchorDay = row?.anchorDay ?? 1;
     if (!anchorDay) anchorDay = 1;
   }
@@ -510,17 +767,6 @@ function updateBillingMonthTraffic(db: Db, machineId: number, at: number, netRx:
 
 const UiMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("subscribe"), machineIds: z.array(z.number().int().positive()).max(10_000) }),
-]);
-
-const SshMessageSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("connect"),
-    machineId: z.number().int().positive(),
-    cols: z.number().int().positive().max(500).optional(),
-    rows: z.number().int().positive().max(200).optional(),
-  }),
-  z.object({ type: z.literal("input"), dataB64: z.string().min(1).max(128 * 1024) }),
-  z.object({ type: z.literal("resize"), cols: z.number().int().positive().max(500), rows: z.number().int().positive().max(200) }),
 ]);
 
 const AgentMessageSchema = z.discriminatedUnion("type", [

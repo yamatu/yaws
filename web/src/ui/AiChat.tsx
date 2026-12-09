@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   AlertTriangle,
   Check,
@@ -289,22 +289,108 @@ async function readFrames(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  const dispatch = (line: string) => {
+    if (!line.trim()) return;
+    try {
+      onEvent(JSON.parse(line) as Record<string, any>);
+    } catch {
+      // A malformed frame is skipped: one bad line must not kill the run.
+    }
+  };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        onEvent(JSON.parse(line) as Record<string, any>);
-      } catch {
-        // A malformed frame is skipped: one bad line must not kill the run.
-      }
-    }
+    for (const line of lines) dispatch(line);
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const line of buffer.split("\n")) dispatch(line);
   }
 }
+
+type ContextInfo = {
+  usedTokens: number;
+  contextWindow: number;
+  percent: number;
+  compacted?: boolean;
+};
+
+/**
+ * Isolated ticking status bar so the 500ms elapsed timer does not re-render
+ * the entire 3,000-line AiChat component and transcript twice per second.
+ */
+const WorkingStatus = memo(function WorkingStatus({
+  progress,
+  clock,
+  running,
+  pending,
+}: {
+  progress: Progress;
+  clock: RefObject<{ start: number; end: number }>;
+  running: boolean;
+  pending: number;
+}) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    setTick((v) => v + 1);
+    const timer = setInterval(() => setTick((v) => v + 1), 500);
+    return () => clearInterval(timer);
+  }, [running]);
+  const c = clock.current;
+  const elapsed = c && c.start ? Math.max(0, (c.end || Date.now()) - c.start) : 0;
+  const label = progressLabel(progress, elapsed, pending);
+  return (
+    <div
+      className="ai-chat-working"
+      data-tone={progressTone(progress)}
+      title={label}
+    >
+      {label}
+    </div>
+  );
+});
+
+const ProposalDiff = memo(function ProposalDiff({
+  kind,
+  before,
+  after,
+}: {
+  kind: Proposal["kind"];
+  before: string;
+  after: string;
+}) {
+  const parts = useMemo(
+    () => (kind === "command" ? null : diffLines(before, after)),
+    [kind, before, after],
+  );
+  return (
+    <pre className="diff-view">
+      {kind === "command"
+        ? after
+        : parts!.map((part, i) => (
+            <span
+              key={i}
+              className={
+                part.added ? "diff-add" : part.removed ? "diff-remove" : ""
+              }
+            >
+              {part.value.split("\n").map((line, j, all) =>
+                j === all.length - 1 && line === "" ? null : (
+                  <span key={j} className="diff-line">
+                    {part.added ? "+" : part.removed ? "-" : " "} {line}
+                    {"\n"}
+                  </span>
+                ),
+              )}
+            </span>
+          ))}
+    </pre>
+  );
+});
 
 /** Lines added/removed by a file card, for the pending list. */
 function diffStat(proposal: Pick<Proposal, "before" | "after">) {
@@ -564,31 +650,11 @@ const Row = memo(function Row({
           <AlertTriangle size={13} /> 需要你确认后才会在服务器上执行
         </div>
       ) : null}
-      <pre className="diff-view">
-        {proposal.kind === "command"
-          ? proposal.after
-          : diffLines(proposal.before, proposal.after).map((part, i) => (
-              <span
-                key={i}
-                className={
-                  part.added
-                    ? "diff-add"
-                    : part.removed
-                      ? "diff-remove"
-                      : ""
-                }
-              >
-                {part.value.split("\n").map((line, j, all) =>
-                  j === all.length - 1 && line === "" ? null : (
-                    <span key={j} className="diff-line">
-                      {part.added ? "+" : part.removed ? "-" : " "} {line}
-                      {"\n"}
-                    </span>
-                  ),
-                )}
-              </span>
-            ))}
-      </pre>
+      <ProposalDiff
+        kind={proposal.kind}
+        before={proposal.before}
+        after={proposal.after}
+      />
       {proposal.result?.output ? (
         <pre className="command-output">{proposal.result.output}</pre>
       ) : null}
@@ -681,6 +747,8 @@ export function AiChat({
   // long as the chat is open: the numbers are a running total, not a comment on
   // the answer that just ended.
   const [usage, setUsage] = useState<Usage | null>(null);
+  const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null);
+  const [compacting, setCompacting] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   // A run that is still going on the server after this view left, e.g. the
   // floating panel was collapsed mid-answer, or the page was reloaded. Instead
@@ -698,10 +766,9 @@ export function AiChat({
    * when its own socket is closed by the stop button.
    */
   const stopping = useRef(false);
-  // The clock is kept in a ref so the ticking status line does not re-render
-  // the whole transcript; `busy` drives the visible updates.
+  // The clock is kept in a ref and read by `WorkingStatus` so the ticking status
+  // line does not re-render the whole transcript.
   const clock = useRef({ start: 0, end: 0 });
-  const [, setTick] = useState(0);
   const controller = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement | null>(null);
   // Whether the view follows the answer as it is written. It starts as `true`
@@ -1039,6 +1106,23 @@ export function AiChat({
       }
     } else if (event.type === "usage") {
       setUsage(event.usage as Usage);
+    } else if (event.type === "context") {
+      const usedTokens = Number(event.usedTokens ?? 0);
+      const contextWindow = Number(event.contextWindow ?? 0);
+      if (contextWindow > 0) {
+        const percent = Math.min(
+          100,
+          Math.max(0, Number(event.percent ?? Math.round((usedTokens / contextWindow) * 100))),
+        );
+        setContextInfo({
+          usedTokens,
+          contextWindow,
+          percent,
+          compacted: Boolean(event.compacted),
+        });
+      }
+    } else if (event.type === "compacting") {
+      setNotice("上下文接近模型上限，已自动压缩较早的对话以防溢出");
     } else if (event.type === "delta") {
       stream.current?.answer(String(event.text));
     } else if (event.type === "answer") {
@@ -1079,8 +1163,8 @@ export function AiChat({
     }, [machineId]);
 
   const followRun = useCallback(
-    async (runId: string, from = 0) => {
-      if (!runId) return;
+    async (cid: string, runId: string, from = 0) => {
+      if (!runId || !cid) return;
       const ac = new AbortController();
       follower.current = ac;
       attached.current = { runId, frames: from };
@@ -1088,8 +1172,9 @@ export function AiChat({
       try {
         const token = getToken();
         const response = await fetch(
-          `/api/ai/conversations/${conversationId}/runs/${runId}/stream?after=${from}`,
+          `/api/ai/conversations/${cid}/runs/${runId}/stream?after=${from}`,
           {
+            credentials: "same-origin",
             headers: token ? { authorization: `Bearer ${token}` } : {},
             signal: ac.signal,
           },
@@ -1122,7 +1207,7 @@ export function AiChat({
         setProgress((old) => (old ? { ...old, kind: "done", last: "" } : old));
       }
     },
-    [conversationId, handleEvent],
+    [handleEvent],
   );
 
   /**
@@ -1135,7 +1220,7 @@ export function AiChat({
    * page does not wait forever on a stream that no longer exists.
    */
   const syncFollow = useCallback(
-    (turns: ChatTurn[], liveRunId: string) => {
+    (cid: string, turns: ChatTurn[], liveRunId: string) => {
       const last = turns.at(-1);
       const running = last?.status === "running";
       if (!running || !last) {
@@ -1158,7 +1243,7 @@ export function AiChat({
       clock.current = { start: last.createdAt || Date.now(), end: 0 };
       // The stored trace is already on screen, so the replay starts after it and
       // the answer is not written twice.
-      void followRun(liveRunId, 0);
+      void followRun(cid, liveRunId, 0);
     },
     [followRun],
   );
@@ -1169,6 +1254,7 @@ export function AiChat({
       if (id !== live.current.conversationId) {
         setQueue([]);
         setHalted(false);
+        setContextInfo(null);
       }
       try {
         const data = await apiFetch<{
@@ -1177,7 +1263,7 @@ export function AiChat({
           usage?: Usage;
           liveRunId?: string;
         }>(`/api/ai/conversations/${id}`);
-        syncFollow(applyConversation(id, data), data.liveRunId ?? "");
+        syncFollow(id, applyConversation(id, data), data.liveRunId ?? "");
       } catch (e) {
         setError(workspaceError(e));
       }
@@ -1191,6 +1277,7 @@ export function AiChat({
   useEffect(() => {
     setHosts([]);
     setUsage(null);
+    setContextInfo(null);
   }, [machineId]);
 
   useEffect(() => {
@@ -1228,7 +1315,7 @@ export function AiChat({
         if (!data.liveRunId && !stale.current) return;
         stale.current = false;
         setError("");
-        syncFollow(applyConversation(id, data), data.liveRunId ?? "");
+        syncFollow(id, applyConversation(id, data), data.liveRunId ?? "");
       } catch {
         // still offline: the next resume tries again
       } finally {
@@ -1247,7 +1334,12 @@ export function AiChat({
   }, [applyConversation, syncFollow]);
 
   useEffect(() => {
-    writeDraft(draftKey(machineId, conversationId), input);
+    const key = draftKey(machineId, conversationId);
+    const timer = window.setTimeout(() => writeDraft(key, input), 250);
+    return () => {
+      window.clearTimeout(timer);
+      writeDraft(key, input);
+    };
   }, [machineId, conversationId, input]);
 
   // Follow the transcript only while the operator is at the end of it. Steps
@@ -1302,13 +1394,7 @@ export function AiChat({
     lastTop.current = node.scrollTop;
   }
 
-  // One shared clock for the run: it stops ticking when the stream is over.
-  useEffect(() => {
-    if (!busy && !following) return;
-    setTick((v) => v + 1);
-    const timer = setInterval(() => setTick((v) => v + 1), 500);
-    return () => clearInterval(timer);
-  }, [busy, following]);
+  // Elapsed timer moved into `WorkingStatus` to avoid re-rendering `AiChat`.
 
   /**
    * Re-attaches to a run that is still going on the server.
@@ -1364,14 +1450,17 @@ export function AiChat({
     setHistory([]);
     cursor.current = NEW_CURSOR;
     setInput(readDraft(draftKey(machineId, "")));
+    setAttachments([]);
     setQueue([]);
     setHalted(false);
     stale.current = false;
+    attached.current = { runId: "", frames: 0 };
     setConversationId("");
     setError("");
     setNotice("");
     setProgress(null);
     setUsage(null);
+    setContextInfo(null);
     setFollowing(false);
     clock.current = { start: 0, end: 0 };
     try {
@@ -1530,8 +1619,47 @@ export function AiChat({
     }
   }
 
+  async function compactConversation() {
+    if (!conversationId) {
+      setNotice("当前还没有可压缩的历史对话");
+      return;
+    }
+    if (busy || following || compacting) {
+      setNotice("请等待当前这一轮结束后再压缩上下文");
+      return;
+    }
+    setCompacting(true);
+    setError("");
+    setNotice("正在压缩较早的对话记录…");
+    try {
+      const data = await apiFetch<{
+        ok: boolean;
+        compacted?: boolean;
+        turnsCompacted?: number;
+      }>(`/api/ai/conversations/${conversationId}/compact`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (data.compacted) {
+        setContextInfo((old) =>
+          old ? { ...old, compacted: true, percent: Math.min(old.percent, 45) } : old,
+        );
+        setNotice(
+          `已将较早的 ${data.turnsCompacted ?? 0} 轮对话压缩为摘要，保留最近 2 轮原文，后续提问不会溢出上下文`,
+        );
+      } else {
+        setNotice("当前对话轮次较少，暂无需压缩");
+      }
+    } catch (e) {
+      setError(workspaceError(e));
+    } finally {
+      setCompacting(false);
+    }
+  }
+
   function runBuiltin(command: BuiltinCommand) {
     if (command === "new") newChat();
+    else if (command === "compact") void compactConversation();
     else if (command === "settings") setSettings(true);
     else if (busy || following) void stopRun();
     else setNotice("当前没有正在运行的一轮");
@@ -1658,6 +1786,7 @@ export function AiChat({
       if (active.length !== hosts.length) setHosts(active);
       const response = await fetch(`/api/ai/machines/${machineId}/chat`, {
         method: "POST",
+        credentials: "same-origin",
         headers: {
           "content-type": "application/json",
           ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -1709,11 +1838,12 @@ export function AiChat({
       // Losing the socket is exactly the case the run is detached for: come
       // back to it instead of leaving a half-written answer on screen.
       const runId = attached.current.runId;
+      const cid = live.current.conversationId;
       const offline =
         !aborted &&
         (/network|failed to fetch|load failed/i.test(String(e)) ||
           /^http_5/.test(workspaceError(e)));
-      if (runId && offline) void followRun(runId, attached.current.frames);
+      if (runId && cid && offline) void followRun(cid, runId, attached.current.frames);
     } finally {
       // Nothing may still be buffered once the run is reported as over: the
       // last tokens belong to the answer the operator is reading.
@@ -1960,10 +2090,6 @@ export function AiChat({
   const lastPrompt = history.at(-1) ?? "";
   const runLabel =
     AUTO_RUN_MODES.find((mode) => mode.value === autoRun)?.label.replace(/（.*）/, "") ?? "";
-  // The elapsed time freezes as soon as the stream is over.
-  const elapsed = clock.current.start
-    ? Math.max(0, (clock.current.end || Date.now()) - clock.current.start)
-    : 0;
   // Shown for the whole conversation, from the stored total and every report
   // that follows. The cache part appears once the provider has said how much of
   // the prompt it served from its cache; a provider that stays quiet is not
@@ -2435,13 +2561,12 @@ export function AiChat({
       {/* The live status is chrome, not transcript content: keeping it outside
           leaves the answer as the element that closes the turn. */}
       {progress ? (
-        <div
-          className="ai-chat-working"
-          data-tone={progressTone(progress)}
-          title={progressLabel(progress, elapsed, pending)}
-        >
-          {progressLabel(progress, elapsed, pending)}
-        </div>
+        <WorkingStatus
+          progress={progress}
+          clock={clock}
+          running={running}
+          pending={pending}
+        />
       ) : null}
       {/* What this conversation has cost, kept on screen like the footer of a
           terminal agent: an answer ending does not make the numbers stop being
@@ -2454,6 +2579,25 @@ export function AiChat({
         <span>输入 {formatTokens(usage?.promptTokens ?? 0)}</span>
         <span>输出 {formatTokens(usage?.completionTokens ?? 0)}</span>
         <span>共 {formatTokens(usage?.totalTokens ?? 0)} tokens</span>
+        {contextInfo ? (
+          <span
+            className="ai-usage-ctx"
+            data-level={
+              contextInfo.percent >= 85
+                ? "high"
+                : contextInfo.percent >= 65
+                  ? "warn"
+                  : "ok"
+            }
+            title={`当前上下文窗口占用约 ${contextInfo.usedTokens} / ${contextInfo.contextWindow} tokens${contextInfo.compacted ? "（已自动压缩）" : ""}`}
+          >
+            上下文 {formatTokens(contextInfo.usedTokens)}/
+            {formatTokens(contextInfo.contextWindow)} · {contextInfo.percent}%
+            <i className="ai-usage-bar">
+              <b style={{ width: `${Math.min(100, contextInfo.percent)}%` }} />
+            </i>
+          </span>
+        ) : null}
         {cache ? (
           <span
             className="ai-usage-cache"
@@ -2466,6 +2610,17 @@ export function AiChat({
               <b style={{ width: `${Math.min(100, cache.rate)}%` }} />
             </i>
           </span>
+        ) : null}
+        {conversationId && !running ? (
+          <button
+            type="button"
+            className="ai-usage-compact"
+            disabled={compacting}
+            title="将较早历史压缩为摘要以释放上下文窗口（也可以输入 /compact）"
+            onClick={() => void compactConversation()}
+          >
+            {compacting ? "压缩中…" : "压缩上下文"}
+          </button>
         ) : null}
       </div>
       {error && (

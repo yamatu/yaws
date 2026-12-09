@@ -15,6 +15,9 @@ data/
 
 # Logs
 *.log
+deploy*.exit
+Dockerfile.yaws-backup-*
+__MACOSX/
 
 # Go
 # The panel serves the two linux builds from /api/agent/binary/<asset>, so they

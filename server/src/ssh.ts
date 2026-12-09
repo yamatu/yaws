@@ -11,11 +11,16 @@ import { decryptText } from "./crypto.js";
 export const MAX_SSH_HOPS = 2;
 
 export class WorkspaceError extends Error {
+  public hopId?: number;
+  public hopName?: string;
   constructor(
     public status: number,
     message: string,
+    meta?: { hopId?: number; hopName?: string },
   ) {
     super(message);
+    if (meta?.hopId != null) this.hopId = meta.hopId;
+    if (meta?.hopName != null) this.hopName = meta.hopName;
   }
 }
 export type SshMachine = {
@@ -51,7 +56,11 @@ export function sshMachine(db: Db, id: number, jump = false): SshMachine {
   if (!machine) throw new WorkspaceError(404, "machine_not_found");
   machine.host = sshHostname(machine.host);
   if (!machine.host || !machine.username.trim())
-    throw new WorkspaceError(409, jump ? "via_not_configured" : "ssh_not_configured");
+    throw new WorkspaceError(
+      409,
+      jump ? "via_not_configured" : "ssh_not_configured",
+      jump ? { hopId: machine.id, hopName: machine.name } : undefined,
+    );
   return machine;
 }
 
@@ -76,31 +85,57 @@ export function sshChain(db: Db, id: number): number[] {
   return chain.reverse();
 }
 
+/** Maximum depth of downstream machines currently reaching the network through `id`. */
+function downstreamDepth(db: Db, id: number): number {
+  if (!id) return 0;
+  const rows = db
+    .prepare("SELECT id, via_machine_id as via FROM machines WHERE deleted_at IS NULL AND via_machine_id > 0")
+    .all() as Array<{ id: number; via: number }>;
+  const children = new Map<number, number[]>();
+  for (const r of rows) {
+    const list = children.get(r.via);
+    if (list) list.push(r.id);
+    else children.set(r.via, [r.id]);
+  }
+  let max = 0;
+  const visited = new Set<number>([id]);
+  const stack: Array<{ node: number; depth: number }> = [{ node: id, depth: 0 }];
+  while (stack.length) {
+    const { node, depth } = stack.pop()!;
+    if (depth > max) max = depth;
+    for (const child of children.get(node) ?? []) {
+      if (visited.has(child)) continue;
+      visited.add(child);
+      stack.push({ node: child, depth: depth + 1 });
+    }
+  }
+  return max;
+}
+
 /**
  * Rejects a relay setting before it is stored: the jump host has to exist with
- * usable SSH credentials, and the new link must not close a loop. Called from
- * the machine create/update routes, so `id` is the machine being edited (0 when
- * it does not exist yet).
+ * usable SSH credentials, the new link must not close a loop, and the total
+ * hop depth including any existing downstream machines must stay within MAX_SSH_HOPS.
  */
 export function assertVia(db: Db, id: number, via: number) {
   if (!via) return;
   if (via === id) throw new WorkspaceError(400, "via_self");
   const host = sshMachine(db, via, true);
   if (host.via === id) throw new WorkspaceError(400, "via_loop");
-  // Walk up from the prospective jump host: if we walk back into `id` the new
-  // link would create a cycle, because that chain is exactly what a later
-  // connection would follow.
   const seen = new Set<number>([via]);
   let current = host;
-  let depth = 1;
+  let upstream = 1;
   while (current.via) {
     const next = current.via;
     if (next === id || seen.has(next))
       throw new WorkspaceError(400, "via_loop");
     seen.add(next);
-    depth += 1;
-    if (depth > MAX_SSH_HOPS) throw new WorkspaceError(400, "via_depth");
+    upstream += 1;
+    if (upstream > MAX_SSH_HOPS) throw new WorkspaceError(400, "via_depth");
     current = sshMachine(db, next, true);
+  }
+  if (id > 0 && upstream + downstreamDepth(db, id) > MAX_SSH_HOPS) {
+    throw new WorkspaceError(400, "via_depth");
   }
 }
 
@@ -209,16 +244,34 @@ export function sshConfig(machine: SshMachine, secret: string): ConnectConfig {
 export function inspectHost(
   machine: SshMachine,
   sock?: ClientChannel,
+  signal?: AbortSignal,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let observed: string | null = null;
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      client.destroy();
+      reject(new WorkspaceError(499, "cancelled"));
+    };
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       client.destroy();
       reject(new WorkspaceError(504, "ssh_timeout"));
     }, 16000);
     const done = (error?: Error) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       client.destroy();
       if (observed) resolve(observed);
       else
@@ -229,19 +282,25 @@ export function inspectHost(
           ),
         );
     };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     client.once("error", done);
     client.once("close", () => done());
-    client.connect({
-      host: machine.host.trim(),
-      port: machine.port,
-      username: machine.username.trim(),
-      readyTimeout: 15000,
-      ...(sock ? { sock } : {}),
-      hostVerifier: (key: Buffer) => {
-        observed = fingerprint(key);
-        return false;
-      },
-    });
+    try {
+      client.connect({
+        host: machine.host.trim(),
+        port: machine.port,
+        username: machine.username.trim(),
+        readyTimeout: 15000,
+        ...(sock ? { sock } : {}),
+        hostVerifier: (key: Buffer) => {
+          observed = fingerprint(key);
+          return false;
+        },
+      });
+    } catch (error) {
+      done(error instanceof Error ? error : new Error("ssh_connect_failed"));
+    }
   });
 }
 
@@ -264,36 +323,59 @@ export function hopErrorCode(
 /** Opens a tunnel from `client` (a jump host) to `next`. */
 function forwardTo(
   client: Client,
+  hop: SshMachine,
   next: SshMachine,
   signal?: AbortSignal,
 ): Promise<ClientChannel> {
   return new Promise((resolve, reject) => {
-    const abort = () => {
-      cleanup();
-      reject(new WorkspaceError(499, "cancelled"));
-    };
+    let settled = false;
+    const meta = { hopId: hop.id, hopName: hop.name };
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
+      client.off("close", onClose);
+      client.off("error", onClose);
+    };
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new WorkspaceError(499, "cancelled", meta));
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new WorkspaceError(502, "via_failed", meta));
     };
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      reject(new WorkspaceError(504, "ssh_timeout"));
+      reject(new WorkspaceError(504, "ssh_timeout", meta));
     }, 15000);
     if (signal?.aborted) return abort();
     signal?.addEventListener("abort", abort, { once: true });
+    client.once("close", onClose);
+    client.once("error", onClose);
     client.forwardOut(
       "127.0.0.1",
       0,
       next.host.trim(),
       next.port,
       (error, stream) => {
+        if (settled) {
+          stream?.destroy();
+          return;
+        }
+        settled = true;
         cleanup();
         if (!error) return resolve(stream);
         reject(
           new WorkspaceError(
             502,
             hopErrorCode((error as any)?.message, (error as any)?.reason),
+            meta,
           ),
         );
       },
@@ -309,36 +391,38 @@ function openClient(
   sock?: ClientChannel,
   jump = false,
 ): Promise<Client> {
+  const meta = jump ? { hopId: machine.id, hopName: machine.name } : undefined;
   let config: ConnectConfig;
   try {
     config = sshConfig(machine, secret);
   } catch (e) {
     if (e instanceof WorkspaceError) {
       if (jump && e.message === "ssh_host_untrusted")
-        throw new WorkspaceError(409, "via_untrusted");
-      throw e;
+        throw new WorkspaceError(409, "via_untrusted", meta);
+      throw new WorkspaceError(e.status, e.message, meta);
     }
-    // The stored password/private key only fails to decrypt when the server
-    // secret changed or the ciphertext is damaged; surface that explicitly
-    // instead of letting it become a generic internal_error.
-    throw new WorkspaceError(409, "ssh_credentials_invalid");
+    throw new WorkspaceError(409, "ssh_credentials_invalid", meta);
   }
   if (sock) config.sock = sock;
   return new Promise((resolve, reject) => {
     const client = new Client();
-    const abort = () => {
-      client.destroy();
-      reject(new WorkspaceError(499, "cancelled"));
+    let settled = false;
+    const detach = () => {
+      signal?.removeEventListener("abort", abort);
     };
+    const fail = (err: WorkspaceError) => {
+      if (settled) return;
+      settled = true;
+      detach();
+      client.destroy();
+      reject(err);
+    };
+    const abort = () => fail(new WorkspaceError(499, "cancelled", meta));
     if (signal?.aborted) return abort();
     signal?.addEventListener("abort", abort, { once: true });
-    client.once("close", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(new WorkspaceError(502, "ssh_closed"));
-    });
+    client.once("close", () => fail(new WorkspaceError(502, "ssh_closed", meta)));
     client.on("error", (error: any) => {
-      // ssh2 reports the reason in `level`; map the ones the operator can act on
-      // to a stable code instead of leaking "ssh_client-authentication".
+      if (settled) return;
       const message = String(error?.message ?? error ?? "ssh error");
       const level = String(error?.level ?? "");
       const code = message.includes("verification")
@@ -348,14 +432,22 @@ function openClient(
           : level === "client-timeout"
             ? "ssh_timeout"
             : "ssh_connect_failed";
-      reject(new WorkspaceError(502, code));
+      fail(new WorkspaceError(502, code, meta));
     });
-    client.once("ready", () => resolve(client));
+    client.once("ready", () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      resolve(client);
+    });
     try {
       client.connect(config);
-    } catch {
-      client.destroy();
-      reject(new WorkspaceError(502, "ssh_connect_failed"));
+    } catch (error) {
+      const msg = String(error instanceof Error ? error.message : error);
+      const code = /key|pem|passphrase|cipher|parse/i.test(msg)
+        ? "ssh_private_key_invalid"
+        : "ssh_connect_failed";
+      fail(new WorkspaceError(code === "ssh_private_key_invalid" ? 409 : 502, code, meta));
     }
   });
 }
@@ -380,7 +472,7 @@ async function relaySock(
       // was never confirmed says nothing about where it leads.
       const client = await openClient(chain[index], secret, signal, sock, true);
       clients.push(client);
-      sock = await forwardTo(client, chain[index + 1], signal);
+      sock = await forwardTo(client, chain[index], chain[index + 1], signal);
     }
   } catch (error) {
     for (const client of clients) client.destroy();
@@ -391,9 +483,9 @@ async function relaySock(
 
 /**
  * Connects to `id`, hopping through every relay the machine is configured with.
- * The returned client is the one talking to the target; the intermediate
- * sessions are kept alive while it is open because they carry its socket, and
- * they are closed with it.
+ * The returned client is the one talking to the target; intermediate relay
+ * sessions tear down the target immediately if any hop drops, and close when
+ * the target closes.
  */
 export async function connectMachine(
   db: Db,
@@ -415,9 +507,17 @@ export async function connectMachine(
     for (const client of clients) client.destroy();
     throw error;
   }
+  const destroyAll = () => {
+    for (const client of clients) client.destroy();
+    target.destroy();
+  };
   target.once("close", () => {
     for (const client of clients) client.destroy();
   });
+  for (const relay of clients) {
+    relay.once("close", destroyAll);
+    relay.on("error", destroyAll);
+  }
   return target;
 }
 
@@ -431,10 +531,98 @@ export async function inspectMachine(
 ): Promise<string> {
   const { chain, clients, sock } = await relaySock(db, id, secret, signal);
   try {
-    return await inspectHost(chain[chain.length - 1], sock);
+    return await inspectHost(chain[chain.length - 1], sock, signal);
   } finally {
     for (const client of clients) client.destroy();
   }
+}
+
+export type PreflightHop = {
+  hopId: number;
+  hopName: string;
+  host: string;
+  port: number;
+  isRelay: boolean;
+  trusted: boolean;
+  status: "ok" | "untrusted" | "error";
+  latencyMs: number;
+  error?: string;
+};
+
+/**
+ * Tests the full bastion relay chain hop-by-hop so operators can verify
+ * connectivity, jump-host forwarding, and trust status in one click.
+ */
+export async function preflightMachine(
+  db: Db,
+  id: number,
+  secret: string,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; hops: PreflightHop[] }> {
+  const ids = sshChain(db, id);
+  const chain = ids.map((hopId) => sshMachine(db, hopId));
+  const hops: PreflightHop[] = [];
+  const clients: Client[] = [];
+  let sock: ClientChannel | undefined;
+  let allOk = true;
+  try {
+    for (let index = 0; index < chain.length; index += 1) {
+      const m = chain[index];
+      const isRelay = index < chain.length - 1;
+      const trusted = hostTrusted(m);
+      const t0 = Date.now();
+      if (!trusted) {
+        hops.push({
+          hopId: m.id,
+          hopName: m.name,
+          host: m.host,
+          port: m.port,
+          isRelay,
+          trusted: false,
+          status: "untrusted",
+          latencyMs: 0,
+          error: isRelay ? "via_untrusted" : "ssh_host_untrusted",
+        });
+        allOk = false;
+        break;
+      }
+      try {
+        const client = await openClient(m, secret, signal, sock, isRelay);
+        clients.push(client);
+        if (isRelay) {
+          sock = await forwardTo(client, m, chain[index + 1], signal);
+        }
+        hops.push({
+          hopId: m.id,
+          hopName: m.name,
+          host: m.host,
+          port: m.port,
+          isRelay,
+          trusted: true,
+          status: "ok",
+          latencyMs: Date.now() - t0,
+        });
+      } catch (err) {
+        const code = err instanceof WorkspaceError ? err.message : "ssh_connect_failed";
+        hops.push({
+          hopId: m.id,
+          hopName: m.name,
+          host: m.host,
+          port: m.port,
+          isRelay,
+          trusted,
+          status: code === "via_untrusted" || code === "ssh_host_untrusted" ? "untrusted" : "error",
+          latencyMs: Date.now() - t0,
+          error: code,
+        });
+        allOk = false;
+        break;
+      }
+    }
+  } finally {
+    for (const client of clients) client.destroy();
+  }
+  return { ok: allOk, hops };
 }
 
 export function shellQuote(text: string) {

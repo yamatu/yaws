@@ -63,6 +63,10 @@ export type DetachedRun = {
   finished: boolean;
   /** When it finished; only set alongside `finished`. */
   finishedAt: number;
+  /** Monotonic sequence id of the first entry currently in `replay`. */
+  baseSeq: number;
+  /** Next monotonic sequence id to assign. */
+  nextSeq: number;
   /** The last frames, replayed in order to a reader that attaches late. */
   replay: Array<Record<string, unknown>>;
   listeners: Set<Listener>;
@@ -89,6 +93,8 @@ export class RunStreams {
       ...input,
       finished: false,
       finishedAt: 0,
+      baseSeq: 0,
+      nextSeq: 0,
       replay: [],
       listeners: new Set(),
       aborters: new Set(),
@@ -140,8 +146,12 @@ export class RunStreams {
 
   /** Publishes one frame to every reader, and remembers it for late readers. */
   emit(run: DetachedRun, event: Record<string, unknown>) {
+    run.nextSeq += 1;
     run.replay.push(event);
-    if (run.replay.length > RUN_REPLAY_KEEP) run.replay.shift();
+    if (run.replay.length > RUN_REPLAY_KEEP) {
+      run.replay.shift();
+      run.baseSeq += 1;
+    }
     for (const listener of [...run.listeners]) {
       try {
         listener(event);
@@ -153,21 +163,23 @@ export class RunStreams {
   }
 
   /**
-   * Attaches a reader. `from` skips frames the reader already has, so a client
-   * that reconnects after a dropped socket does not duplicate the answer it
-   * already rendered. Returns the frames to send first, or `null` when the run
-   * is unknown (the caller then answers 404 rather than streaming nothing).
+   * Attaches a reader. `from` skips frames the reader already has (accounting
+   * for ring-buffer shifts via `baseSeq`), so a client that reconnects after a
+   * long stream does not silently lose frames once `from > RUN_REPLAY_KEEP`.
    */
   attach(
     runId: string,
     listener: Listener,
     from = 0,
-  ): { replay: Array<Record<string, unknown>> } | null {
+  ): { replay: Array<Record<string, unknown>>; gap: boolean; total: number } | null {
     const run = this.runs.get(runId);
     if (!run) return null;
-    const replay = run.replay.slice(Math.max(0, from));
+    const requested = Math.max(0, from);
+    const gap = requested > 0 && requested < run.baseSeq;
+    const offset = Math.max(0, requested - run.baseSeq);
+    const replay = run.replay.slice(offset);
     run.listeners.add(listener);
-    return { replay };
+    return { replay, gap, total: run.nextSeq };
   }
 
   detach(run: DetachedRun, listener: Listener) {

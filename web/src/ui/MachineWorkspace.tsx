@@ -7,11 +7,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
-import { apiFetch } from "./api";
+import { apiFetch, type Machine } from "./api";
 import { getToken } from "./auth";
+import { sshTarget } from "./format";
+import { viaChain, viaLabel } from "./sshVia";
 import {
   ArrowLeft,
   RotateCw,
@@ -20,6 +22,8 @@ import {
   Folder,
   Sparkles,
   ShieldCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Keyboard,
@@ -109,29 +113,52 @@ function bytesToBase64(bytes: Uint8Array): string {
  */
 export function MachineWorkspace({
   machineId,
+  machine,
+  machines,
+  onMachinesChanged,
   label,
   active,
+  shouldConnect = true,
   hidden,
   onStatus,
 }: {
   machineId: number;
+  machine?: Machine;
+  machines?: Machine[];
+  onMachinesChanged?: () => void;
   label: string;
   /** Only the active pane is visible and may take the keyboard focus. */
   active: boolean;
+  /** Remembered background tabs wait until first activated before connecting. */
+  shouldConnect?: boolean;
   /** Background panes stay mounted and connected, but are not rendered. */
   hidden?: boolean;
   onStatus?: (machineId: number, status: SshStatus) => void;
 }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedTab = active
+    ? (searchParams.get("tab") as WorkspaceTab | null)
+    : null;
+  const initialTab: WorkspaceTab =
+    requestedTab === "files" || requestedTab === "ai" || requestedTab === "terminal"
+      ? requestedTab
+      : storedTabFor(machineId);
   const [error, setError] = useState<string | null>(null);
+  const [failedHop, setFailedHop] = useState<{
+    hopId: number;
+    hopName: string;
+    untrusted: boolean;
+  } | null>(null);
   const [status, setStatus] = useState<SshStatus>("idle");
   const [termReady, setTermReady] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
-  const [tab, setTab] = useState<WorkspaceTab>(() => storedTabFor(machineId));
-  const [visited, setVisited] = useState(() => {
-    const initial = storedTabFor(machineId);
-    return { files: initial === "files", ai: initial === "ai" };
-  });
+  const [tab, setTab] = useState<WorkspaceTab>(initialTab);
+  const [visited, setVisited] = useState(() => ({
+    files: initialTab === "files",
+    ai: initialTab === "ai",
+  }));
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   // While browsing or editing files the SSH session stays visible in a side panel, so
   // commands can be run next to the file that is being worked on.
   const [dockTerminal, setDockTerminal] = useState(true);
@@ -160,6 +187,8 @@ export function MachineWorkspace({
   // real clicks).
   const [keyChecked, setKeyChecked] = useState(false);
   const [hostKey, setHostKey] = useState<{
+    targetId: number;
+    targetName: string;
     address: string;
     fingerprint: string;
   } | null>(null);
@@ -171,6 +200,25 @@ export function MachineWorkspace({
   const wsRef = useRef<WebSocket | null>(null);
 
   const docked = dockTerminal && trusted && tab !== "terminal";
+  const hopCount = useMemo(
+    () => (machines ? Math.max(0, viaChain(machines, machineId).length - 1) : machine?.viaMachineId ? 1 : 0),
+    [machines, machineId, machine?.viaMachineId],
+  );
+  const relayLabel = useMemo(
+    () => (machines ? viaLabel(machines, machineId) : machine?.viaName ? `经由 ${machine.viaName}` : ""),
+    [machines, machineId, machine?.viaName],
+  );
+
+  // Sync deep-link ?tab=files / ?tab=ai when navigating from BastionPage.
+  useEffect(() => {
+    if (!active) return;
+    const qp = searchParams.get("tab");
+    if (qp === "files" || qp === "ai" || qp === "terminal") {
+      setTab(qp);
+      rememberTab(machineId, qp);
+      if (qp !== "terminal") setVisited((v) => ({ ...v, [qp]: true }));
+    }
+  }, [active, machineId, searchParams]);
 
   // The session bar shows at a glance which servers are connected.
   useEffect(() => {
@@ -194,17 +242,30 @@ export function MachineWorkspace({
       });
     return () => ac.abort();
   }, [machineId]);
-  async function inspect() {
+  async function inspect(targetId = machineId, targetName = label) {
     setTrustBusy(true);
     setError(null);
+    setFailedHop(null);
     try {
-      setHostKey(
-        await apiFetch(
-          `/api/machines/${machineId}/workspace/host-key/inspect`,
-          { method: "POST" },
-        ),
+      const res = await apiFetch<{ address: string; fingerprint: string }>(
+        `/api/machines/${targetId}/workspace/host-key/inspect`,
+        { method: "POST" },
       );
-    } catch (e) {
+      setHostKey({
+        targetId,
+        targetName,
+        address: res.address,
+        fingerprint: res.fingerprint,
+      });
+    } catch (e: any) {
+      const code = e instanceof Error ? e.message : "";
+      if (e?.hopId) {
+        setFailedHop({
+          hopId: Number(e.hopId),
+          hopName: String(e.hopName ?? `#${e.hopId}`),
+          untrusted: code === "via_untrusted",
+        });
+      }
       setError(workspaceError(e));
     } finally {
       setTrustBusy(false);
@@ -213,14 +274,31 @@ export function MachineWorkspace({
   async function trust() {
     if (!hostKey) return;
     setTrustBusy(true);
+    setError(null);
     try {
-      await apiFetch(`/api/machines/${machineId}/workspace/host-key`, {
+      await apiFetch(`/api/machines/${hostKey.targetId}/workspace/host-key`, {
         method: "PUT",
-        body: JSON.stringify(hostKey),
+        body: JSON.stringify({
+          address: hostKey.address,
+          fingerprint: hostKey.fingerprint,
+        }),
       });
-      setTrusted(true);
+      const wasRelay = hostKey.targetId !== machineId;
       setHostKey(null);
-      setConnectNonce((v) => v + 1);
+      setFailedHop(null);
+      onMachinesChanged?.();
+      if (wasRelay) {
+        // Relay is now trusted: if the target itself isn't trusted yet, read its
+        // fingerprint right away; otherwise reconnect immediately.
+        if (!trusted) {
+          void inspect(machineId, label);
+        } else {
+          setConnectNonce((v) => v + 1);
+        }
+      } else {
+        setTrusted(true);
+        setConnectNonce((v) => v + 1);
+      }
     } catch (e) {
       setError(workspaceError(e));
     } finally {
@@ -316,7 +394,7 @@ export function MachineWorkspace({
       fitRef.current = fit;
       setTermReady(true);
     })().catch(() => {
-      setError("terminal_init_failed");
+      setError(workspaceError(new Error("terminal_init_failed")));
     });
 
     return () => {
@@ -339,7 +417,7 @@ export function MachineWorkspace({
   }, [active, status]);
 
   useEffect(() => {
-    if (!trusted) return;
+    if (!trusted || !shouldConnect) return;
     const token = getToken();
     if (!token) return;
     const term = termRef.current;
@@ -347,6 +425,7 @@ export function MachineWorkspace({
     if (!termReady || !term || !fit) return;
 
     setError(null);
+    setFailedHop(null);
     setStatus("connecting");
 
     const url = new URL("/ws/ssh", window.location.origin);
@@ -356,14 +435,16 @@ export function MachineWorkspace({
     ]);
     wsRef.current = ws;
     let alive = true;
+    let wasConnected = false;
     let outputBytes = 0;
+    const timeoutMs = 25_000 + hopCount * 15_000;
     const timeout = window.setTimeout(() => {
       if (alive) {
         setError("连接超时");
         ws.close();
         setStatus("closed");
       }
-    }, 25000);
+    }, timeoutMs);
 
     const sendResize = () => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -372,8 +453,13 @@ export function MachineWorkspace({
       );
     };
 
+    let resizeRaf = 0;
     const onWindowResize = () => {
-      if (fitSafely()) sendResize();
+      if (resizeRaf) return;
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (fitSafely()) sendResize();
+      });
     };
     const resizeObserver = new ResizeObserver(onWindowResize);
     if (containerRef.current) resizeObserver.observe(containerRef.current);
@@ -410,6 +496,7 @@ export function MachineWorkspace({
         const msg = JSON.parse(String(e.data ?? "{}"));
         if (msg.type === "ready") {
           clearTimeout(timeout);
+          wasConnected = true;
           setStatus("connected");
           return;
         }
@@ -428,12 +515,26 @@ export function MachineWorkspace({
         }
         if (msg.type === "exit") {
           setStatus("closed");
+          if (wasConnected) {
+            term.writeln("\r\n\x1b[33m[连接已断开，可点击「重新连接」恢复会话]\x1b[0m");
+          }
           return;
         }
         if (msg.type === "error") {
           clearTimeout(timeout);
-          setError(workspaceError(new Error(String(msg.error ?? "ssh_error"))));
+          const code = String(msg.error ?? "ssh_error");
+          if (msg.hopId != null) {
+            setFailedHop({
+              hopId: Number(msg.hopId),
+              hopName: String(msg.hopName ?? `#${msg.hopId}`),
+              untrusted: code === "via_untrusted",
+            });
+          }
+          setError(workspaceError(new Error(code)));
           setStatus("closed");
+          if (wasConnected) {
+            term.writeln(`\r\n\x1b[31m[终端断开：${workspaceError(new Error(code))}]\x1b[0m`);
+          }
           return;
         }
       } catch {
@@ -445,13 +546,14 @@ export function MachineWorkspace({
       if (wsRef.current === ws) setStatus("closed");
     };
     ws.onerror = () => {
-      setError("ws_error");
+      setError(workspaceError(new Error("ws_error")));
       if (wsRef.current === ws) setStatus("closed");
     };
 
     return () => {
       alive = false;
       clearTimeout(timeout);
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
       resizeObserver.disconnect();
       try {
         onTermResize.dispose();
@@ -466,7 +568,7 @@ export function MachineWorkspace({
       }
       wsRef.current = null;
     };
-  }, [machineId, termReady, connectNonce, trusted]);
+  }, [machineId, termReady, connectNonce, trusted, shouldConnect, hopCount]);
 
   const tabs = useMemo(
     () =>
@@ -490,7 +592,19 @@ export function MachineWorkspace({
           <ArrowLeft size={18} />
         </Link>
         <div className="flex-1 min-w-0">
-          <div className="font-bold tracking-wide">SSH · {label}</div>
+          <div className="flex flex-wrap items-center gap-2 font-bold tracking-wide">
+            <span className="truncate">SSH · {label}</span>
+            {machine?.sshHost ? (
+              <span className="hidden font-mono text-xs font-normal text-white/40 sm:inline">
+                {sshTarget(machine.sshUser || "—", machine.sshHost, machine.sshPort ?? 22)}
+              </span>
+            ) : null}
+            {relayLabel ? (
+              <span className="rounded-full border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-normal text-sky-300">
+                {relayLabel}
+              </span>
+            ) : null}
+          </div>
           <div className="flex items-center gap-1.5 text-xs text-white/40">
             <span
               className={`inline-block h-1.5 w-1.5 rounded-full ${
@@ -507,9 +621,24 @@ export function MachineWorkspace({
                 ? "连接中..."
                 : status === "closed"
                   ? "已断开"
-                  : ""}
+                  : !shouldConnect
+                    ? "待连接"
+                    : ""}
           </div>
         </div>
+        {tab === "terminal" && !docked ? (
+          <button
+            className="icon-btn"
+            title={sidebarOpen ? "收起左侧边栏" : "展开左侧边栏"}
+            aria-label={sidebarOpen ? "收起左侧边栏" : "展开左侧边栏"}
+            onClick={() => {
+              setSidebarOpen((v) => !v);
+              window.setTimeout(() => window.dispatchEvent(new Event("resize")), 0);
+            }}
+          >
+            {sidebarOpen ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}
+          </button>
+        ) : null}
         <button
           className="icon-btn"
           title="主机指纹"
@@ -547,10 +676,33 @@ export function MachineWorkspace({
       </div>
 
       {error ? (
-        <div className="mx-4 mt-3 yaws-alert-error">
-          {error === "ssh_not_configured"
-            ? "未配置 SSH（请先在机器详情页填写 SSH Host/User/认证信息）"
-            : `连接失败：${error}`}
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-2 yaws-alert-error">
+          <span className="flex-1">
+            {failedHop
+              ? `中转主机「${failedHop.hopName}」连接失败：${error}`
+              : `连接失败：${error}`}
+          </span>
+          {failedHop?.untrusted ? (
+            <button
+              type="button"
+              className="yaws-btn-primary !px-2.5 !py-1 !text-xs"
+              disabled={trustBusy}
+              onClick={() => void inspect(failedHop.hopId, failedHop.hopName)}
+            >
+              读取并信任「{failedHop.hopName}」指纹
+            </button>
+          ) : null}
+          {failedHop ? (
+            <button
+              type="button"
+              className="yaws-btn !px-2.5 !py-1 !text-xs"
+              onClick={() =>
+                navigate(`/app/machines/${failedHop.hopId}/ssh`, { replace: true })
+              }
+            >
+              切换到「{failedHop.hopName}」
+            </button>
+          ) : null}
         </div>
       ) : null}
       {notice ? (
@@ -561,7 +713,11 @@ export function MachineWorkspace({
 
       {((!trusted && keyChecked) || hostKey) && (
         <div className="host-key-prompt">
-          <strong>SSH 主机身份</strong>
+          <strong>
+            {hostKey && hostKey.targetId !== machineId
+              ? `中转主机指纹 · ${hostKey.targetName}`
+              : "SSH 主机身份"}
+          </strong>
           {hostKey ? (
             <>
               <code>
@@ -643,13 +799,16 @@ export function MachineWorkspace({
         style={{ ["--split-main" as string]: `${split}%` }}
       >
         <div
-          className={`terminal-workspace${docked ? " docked-mini" : ""}`}
+          className={`terminal-workspace${docked || !sidebarOpen ? " docked-mini" : ""}`}
           style={{ display: tab === "terminal" || docked ? "grid" : "none" }}
         >
           <SshShortcuts
             machineId={machineId}
             connected={status === "connected"}
             trusted={trusted}
+            statsActive={active && tab === "terminal" && !docked && sidebarOpen}
+            machines={machines}
+            onMachinesChanged={onMachinesChanged}
             onOpen={(target) =>
               navigate(`/app/machines/${target}/ssh`, { replace: true })
             }
@@ -665,8 +824,23 @@ export function MachineWorkspace({
               termRef.current?.focus();
             }}
           />
-          <div className="terminal-pane">
+          <div className="terminal-pane relative">
             <div ref={containerRef} className="terminal-host" />
+            {trusted && status === "closed" ? (
+              <div className="absolute bottom-3 right-3 z-10 flex items-center gap-2 rounded-xl border border-amber-400/30 bg-[#0d1424]/95 px-3 py-2 text-xs text-amber-200 shadow-xl">
+                <span>终端连接已断开</span>
+                <button
+                  type="button"
+                  className="yaws-btn-primary !px-2.5 !py-1 !text-xs"
+                  onClick={() => {
+                    wsRef.current?.close();
+                    setConnectNonce((n) => n + 1);
+                  }}
+                >
+                  重新连接
+                </button>
+              </div>
+            ) : null}
             {keyBar ? (
               <MobileKeyBar
                 mods={mods}
@@ -690,18 +864,30 @@ export function MachineWorkspace({
             label="调整终端面板比例"
           />
         ) : null}
-        {trusted && visited.files && (
+        {visited.files && (
           <div className="workspace-tab-body" hidden={tab !== "files"}>
-            <Suspense fallback={<div className="p-4">加载文件…</div>}>
-              <Files machineId={machineId} onRoot={setRoot} />
-            </Suspense>
+            {trusted ? (
+              <Suspense fallback={<div className="p-4">加载文件…</div>}>
+                <Files machineId={machineId} onRoot={setRoot} />
+              </Suspense>
+            ) : (
+              <div className="p-6 text-sm text-white/55">
+                请先在上方确认 SSH 主机指纹后使用 SFTP 文件管理。
+              </div>
+            )}
           </div>
         )}
-        {trusted && visited.ai && (
+        {visited.ai && (
           <div className="workspace-tab-body" hidden={tab !== "ai"}>
-            <Suspense fallback={<div className="p-4">加载 AI…</div>}>
-              <AI machineId={machineId} initialRoot={root} />
-            </Suspense>
+            {trusted ? (
+              <Suspense fallback={<div className="p-4">加载 AI…</div>}>
+                <AI machineId={machineId} initialRoot={root} />
+              </Suspense>
+            ) : (
+              <div className="p-6 text-sm text-white/55">
+                请先在上方确认 SSH 主机指纹后使用 AI 运维助手。
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -248,20 +248,34 @@ export function FileWorkspace({
     setBusy(true);
     setError("");
     try {
-      const path = `${dir.replace(/\/$/, "")}/${selected.name}`;
-      const res = await fetch(
-        `${base}/upload?path=${encodeURIComponent(path)}`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${getToken()}`,
-            "content-type": "application/octet-stream",
+      const targetPath = `${dir.replace(/\/$/, "")}/${selected.name}`;
+      const doUpload = (overwrite: boolean) =>
+        fetch(
+          `${base}/upload?path=${encodeURIComponent(targetPath)}${overwrite ? "&overwrite=1" : ""}`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              authorization: `Bearer ${getToken()}`,
+              "content-type": "application/octet-stream",
+            },
+            body: selected,
           },
-          body: selected,
-        },
-      );
+        );
+      let res = await doUpload(false);
+      if (res.status === 409) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        if (
+          body.error === "file_changed" &&
+          window.confirm(`远程目录已存在「${selected.name}」，是否覆盖上传？`)
+        ) {
+          res = await doUpload(true);
+        } else {
+          throw new Error(body.error ?? "file_changed");
+        }
+      }
       if (!res.ok) {
-        const body = (await res.json()) as { error?: string };
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error ?? `http_${res.status}`);
       }
       setNotice(`已上传 ${selected.name}`);

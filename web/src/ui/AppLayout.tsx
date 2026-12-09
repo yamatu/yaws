@@ -1,5 +1,5 @@
 import { Link, Outlet, useNavigate } from "react-router-dom";
-import { currentUser, forgetSession } from "./session";
+import { currentUser, logoutSession } from "./session";
 
 export function AppLayout() {
   const nav = useNavigate();
@@ -30,7 +30,7 @@ export function AppLayout() {
         <button
           className="yaws-btn"
           onClick={() => {
-            forgetSession();
+            void logoutSession();
             nav("/login", { replace: true });
           }}
         >

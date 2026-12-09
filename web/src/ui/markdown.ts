@@ -54,7 +54,8 @@ export function decodeEntities(text: string): string {
   return text.replace(/&(?:#(\d{1,6})|#x([0-9a-f]{1,5})|([a-z]{2,8}));/gi, (all, dec, hex, name) => {
     if (dec) return codePoint(Number(dec));
     if (hex) return codePoint(parseInt(hex, 16));
-    return ENTITIES[String(name).toLowerCase()] ?? all;
+    const key = String(name).toLowerCase();
+    return Object.hasOwn(ENTITIES, key) ? ENTITIES[key] : all;
   });
 }
 
@@ -194,7 +195,12 @@ function intraword(source: string, start: number, marker: string): boolean {
   return /[A-Za-z0-9]/.test(before) || /[A-Za-z0-9]/.test(after ?? "");
 }
 
-export function parseInline(source: string): Inline[] {
+const MAX_INLINE_DEPTH = 24;
+
+export function parseInline(source: string, depth = 0): Inline[] {
+  if (depth >= MAX_INLINE_DEPTH) {
+    return source ? [{ kind: "text", text: decodeEntities(source) }] : [];
+  }
   const out: Inline[] = [];
   let text = "";
   const flush = () => {
@@ -206,10 +212,10 @@ export function parseInline(source: string): Inline[] {
     out.push(node);
   };
   let i = 0;
-  while (i < source.length) {
-    const rest = source.slice(i);
+  const len = source.length;
+  while (i < len) {
     const char = source[i];
-    if (char === "\\" && i + 1 < source.length && /[\\`*_~[\]()#!>|+\-.!]/.test(source[i + 1])) {
+    if (char === "\\" && i + 1 < len && /[\\`*_~[\]()#!>|+\-.!]/.test(source[i + 1])) {
       text += source[i + 1];
       i += 2;
       continue;
@@ -220,66 +226,72 @@ export function parseInline(source: string): Inline[] {
       continue;
     }
     if (char === "`") {
-      const ticks = /^`+/.exec(rest)![0];
-      const end = rest.indexOf(ticks, ticks.length);
-      if (end > ticks.length) {
-        const value = rest.slice(ticks.length, end);
+      let tickEnd = i + 1;
+      while (tickEnd < len && source[tickEnd] === "`") tickEnd++;
+      const ticks = source.slice(i, tickEnd);
+      const end = source.indexOf(ticks, tickEnd);
+      if (end > tickEnd) {
+        const value = source.slice(tickEnd, end);
         if (!value.includes("\n")) {
           push({ kind: "code", text: value.trim() });
-          i += end + ticks.length;
+          i = end + ticks.length;
           continue;
         }
       }
     }
     if (char === "[" || (char === "!" && source[i + 1] === "[")) {
       const image = char === "!";
-      const link = matchLink(image ? rest.slice(1) : rest);
+      const link = matchLink(source.slice(image ? i + 1 : i));
       if (link) {
-        push({ kind: "link", href: link.href, children: parseInline(link.text) });
+        push({ kind: "link", href: link.href, children: parseInline(link.text, depth + 1) });
         i += link.length + (image ? 1 : 0);
         continue;
       }
     }
     if (char === "<") {
-      const auto = matchAutolink(rest);
+      const auto = matchAutolink(source.slice(i));
       if (auto) {
         push({ kind: "link", href: auto.href, children: [{ kind: "text", text: auto.text }] });
         i += auto.length;
         continue;
       }
     }
-    if (/^https?:\/\//i.test(rest) && (i === 0 || /[\s(（[【「『"'>]/.test(source[i - 1]))) {
-      const url = matchUrl(rest);
+    if (
+      (char === "h" || char === "H") &&
+      (i === 0 || /[\s(（[【「『"'>]/.test(source[i - 1])) &&
+      (source.startsWith("http://", i) || source.startsWith("https://", i) || /^https?:\/\//i.test(source.slice(i, i + 8)))
+    ) {
+      const url = matchUrl(source.slice(i));
       if (url) {
         push({ kind: "link", href: url.href, children: [{ kind: "text", text: url.text }] });
         i += url.length;
         continue;
       }
     }
-    if (rest.startsWith("***")) {
+    if (char === "*" && source[i + 1] === "*" && source[i + 2] === "*") {
       const inner = matchDelimiter(source, i, "***");
       if (inner) {
         push({
           kind: "strong",
-          children: [{ kind: "em", children: parseInline(inner.value) }],
+          children: [{ kind: "em", children: parseInline(inner.value, depth + 1) }],
         });
         i += inner.length;
         continue;
       }
     }
-    if (rest.startsWith("**") || rest.startsWith("__")) {
-      const marker = rest.slice(0, 2);
+    if ((char === "*" && source[i + 1] === "*") || (char === "_" && source[i + 1] === "_")) {
+      const marker = char + char;
       const inner = matchDelimiter(source, i, marker);
       if (inner && !intraword(source, i, marker)) {
-        push({ kind: "strong", children: parseInline(inner.value) });
+        push({ kind: "strong", children: parseInline(inner.value, depth + 1) });
         i += inner.length;
         continue;
       }
     }
-    if (rest.startsWith("~~")) {
+    if (char === "~" && source[i + 1] === "~") {
       const inner = matchDelimiter(source, i, "~~");
       if (inner) {
-        push({ kind: "del", children: parseInline(inner.value) });
+        push({ kind: "del", children: parseInline(inner.value, depth + 1) });
         i += inner.length;
         continue;
       }
@@ -287,7 +299,7 @@ export function parseInline(source: string): Inline[] {
     if (char === "*" || char === "_") {
       const inner = matchDelimiter(source, i, char);
       if (inner && !intraword(source, i, char)) {
-        push({ kind: "em", children: parseInline(inner.value) });
+        push({ kind: "em", children: parseInline(inner.value, depth + 1) });
         i += inner.length;
         continue;
       }
@@ -319,7 +331,9 @@ function fences(lines: string[], index: number, end: number): { block: Block; ne
   return { block: { kind: "code", lang, text: body.join("\n") }, next: i };
 }
 
-function quote(lines: string[], index: number, end: number): { block: Block; next: number } {
+const MAX_BLOCK_DEPTH = 24;
+
+function quote(lines: string[], index: number, end: number, depth = 0): { block: Block; next: number } {
   const body: string[] = [];
   let i = index;
   while (i < end) {
@@ -343,7 +357,10 @@ function quote(lines: string[], index: number, end: number): { block: Block; nex
     body.push(line);
     i++;
   }
-  return { block: { kind: "quote", blocks: parseBlocks(body, 0, body.length) }, next: i };
+  const blocks: Block[] = depth >= MAX_BLOCK_DEPTH
+    ? [{ kind: "paragraph", children: parseInline(body.join("\n")) }]
+    : parseBlocks(body, 0, body.length, depth + 1);
+  return { block: { kind: "quote", blocks }, next: i };
 }
 
 function table(lines: string[], index: number, end: number): { block: Block; next: number } | null {
@@ -370,7 +387,7 @@ function table(lines: string[], index: number, end: number): { block: Block; nex
   };
 }
 
-function list(lines: string[], index: number, end: number): { block: Block; next: number } {
+function list(lines: string[], index: number, end: number, depth = 0): { block: Block; next: number } {
   const first = listMarker(lines[index])!;
   const items: ListItem[] = [];
   let i = index;
@@ -422,7 +439,11 @@ function list(lines: string[], index: number, end: number): { block: Block; next
     items.push({
       children: parseInline(head.join("\n").trim()),
       checked,
-      blocks: rest.length ? parseBlocks(rest, 0, rest.length) : [],
+      blocks: rest.length
+        ? depth >= MAX_BLOCK_DEPTH
+          ? [{ kind: "paragraph", children: parseInline(rest.join("\n")) }]
+          : parseBlocks(rest, 0, rest.length, depth + 1)
+        : [],
     });
   }
   return {
@@ -431,7 +452,7 @@ function list(lines: string[], index: number, end: number): { block: Block; next
   };
 }
 
-export function parseBlocks(lines: string[], start: number, end: number): Block[] {
+export function parseBlocks(lines: string[], start: number, end: number, depth = 0): Block[] {
   const blocks: Block[] = [];
   let i = start;
   while (i < end) {
@@ -462,7 +483,7 @@ export function parseBlocks(lines: string[], start: number, end: number): Block[
       continue;
     }
     if (/^\s{0,3}>/.test(line)) {
-      const result = quote(lines, i, end);
+      const result = quote(lines, i, end, depth);
       blocks.push(result.block);
       i = result.next;
       continue;
@@ -474,7 +495,7 @@ export function parseBlocks(lines: string[], start: number, end: number): Block[
       continue;
     }
     if (listMarker(line)) {
-      const result = list(lines, i, end);
+      const result = list(lines, i, end, depth);
       blocks.push(result.block);
       i = result.next;
       continue;

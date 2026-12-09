@@ -2,15 +2,35 @@ import { clearToken, getToken } from "./auth";
 
 export const API_BASE = "";
 
+export type ApiFetchInit = RequestInit & {
+  /** Skip hard navigation to `/login` when a session check handles 401 itself. */
+  suppressAuthRedirect?: boolean;
+};
+
+const SESSION_AUTH_ERRORS = new Set(["missing_token", "invalid_token", "unauthorized"]);
+
+let onSessionExpiredHook: (() => void) | null = null;
+
+/** Registers a callback (used by `session.ts`) to clear in-memory session state on 401. */
+export function registerSessionExpiredHook(fn: () => void) {
+  onSessionExpiredHook = fn;
+}
+
 /**
  * A cached login the server no longer accepts must not leave the app showing
  * empty pages: drop it and send the operator back to the login form with a
  * hint, remembering where they were so they can carry on after signing in.
  */
-function expiredLogin(path: string) {
+function expiredLogin(path: string, errorCode: string | undefined, suppressRedirect?: boolean) {
   if (path.startsWith("/api/auth/")) return; // a rejected password is a form error
-  if (!getToken()) return; // nothing cached, so nothing expired
+  // Only treat an actual YAWS session failure as an expired login — never let
+  // wrong currentPassword (`invalid_credentials`) or upstream OAuth 401s
+  // (`official_auth_expired`) wipe the operator's admin session.
+  if (errorCode && !SESSION_AUTH_ERRORS.has(errorCode)) return;
+  const hadToken = Boolean(getToken());
   clearToken();
+  onSessionExpiredHook?.();
+  if (!hadToken || suppressRedirect) return;
   if (typeof window === "undefined" || !window.location) return;
   const { pathname, search } = window.location;
   if (pathname === "/login") return;
@@ -20,60 +40,71 @@ function expiredLogin(path: string) {
   );
 }
 
-async function httpError(path: string, res: Response): Promise<Error> {
-  if (res.status === 401) expiredLogin(path);
+async function httpError(path: string, res: Response, suppressRedirect?: boolean): Promise<Error> {
   let body: any = null;
   try {
     body = await res.json();
   } catch {
     // ignore
   }
-  const err = new Error(body?.error ?? `http_${res.status}`);
+  const errorCode = typeof body?.error === "string" ? body.error : undefined;
+  if (res.status === 401) expiredLogin(path, errorCode, suppressRedirect);
+  const err = new Error(errorCode ?? `http_${res.status}`);
   (err as any).status = res.status;
+  if (body && typeof body === "object") {
+    if (body.hopId != null) (err as any).hopId = body.hopId;
+    if (body.hopName != null) (err as any).hopName = body.hopName;
+  }
   return err;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
+  const { suppressAuthRedirect, ...rest } = init ?? {};
   const token = getToken();
   const headers: HeadersInit = {
     ...(token ? { authorization: `Bearer ${token}` } : {}),
-    ...(init?.body ? { "content-type": "application/json" } : {}),
-    ...(init?.headers ?? {}),
+    ...(rest.body ? { "content-type": "application/json" } : {}),
+    ...(rest.headers ?? {}),
   };
   const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
+    credentials: "same-origin",
+    ...rest,
     headers,
   });
-  if (!res.ok) throw await httpError(path, res);
+  if (!res.ok) throw await httpError(path, res, suppressAuthRedirect);
   return (await res.json()) as T;
 }
 
-export async function apiFetchText(path: string, init?: RequestInit): Promise<string> {
+export async function apiFetchText(path: string, init?: ApiFetchInit): Promise<string> {
+  const { suppressAuthRedirect, ...rest } = init ?? {};
   const token = getToken();
   const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
+    credentials: "same-origin",
+    ...rest,
     headers: {
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
+      ...(rest.headers ?? {}),
     },
   });
-  if (!res.ok) throw await httpError(path, res);
+  if (!res.ok) throw await httpError(path, res, suppressAuthRedirect);
   return await res.text();
 }
 
 export async function apiFetchBlob(
   path: string,
-  init?: RequestInit
+  init?: ApiFetchInit
 ): Promise<{ blob: Blob; filename?: string; contentType?: string }> {
+  const { suppressAuthRedirect, ...rest } = init ?? {};
   const token = getToken();
   const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
+    credentials: "same-origin",
+    ...rest,
     headers: {
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
+      ...(rest.headers ?? {}),
     },
   });
-  if (!res.ok) throw await httpError(path, res);
+  if (!res.ok) throw await httpError(path, res, suppressAuthRedirect);
   const cd = res.headers.get("content-disposition") ?? "";
   const m = cd.match(/filename=\"?([^\";]+)\"?/i);
   const filename = m?.[1];
@@ -103,9 +134,13 @@ export type Machine = {
   sshAuthType?: "password" | "key";
   sshHasPassword?: boolean;
   sshHasKey?: boolean;
+  sshTrusted?: boolean;
+  hideFromPublic?: boolean;
   /** Machine id this host is reached through (0/absent = direct). */
   viaMachineId?: number;
   viaName?: string;
+  viaChildrenCount?: number;
+  activeSessions?: number;
   expiresAt: number | null;
   purchaseAmountCents: number;
   billingCycle: "month" | "quarter" | "half_year" | "year" | "two_year" | "three_year";

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiFetch, apiFetchBlob } from "./api";
-import { getToken, setToken } from "./auth";
+import { getToken, setToken, tokenPersisted } from "./auth";
+import { seedSession, type SessionUser } from "./session";
 import { useDocumentTitle } from "./documentTitle";
 import { TelegramAiSettings } from "./TelegramAiSettings";
 
@@ -149,7 +150,7 @@ export function SettingsPage() {
               setError(null);
               setOk(null);
               try {
-                const res = await apiFetch<{ ok: true; token: string }>("/api/me/credentials", {
+                const res = await apiFetch<{ ok: true; token: string; user?: SessionUser; persist?: boolean }>("/api/me/credentials", {
                   method: "PUT",
                   body: JSON.stringify({
                     username: username.trim() ? username.trim() : undefined,
@@ -157,7 +158,9 @@ export function SettingsPage() {
                     newPassword: newPassword.trim() ? newPassword.trim() : undefined,
                   }),
                 });
-                setToken(res.token);
+                const persist = typeof res.persist === "boolean" ? res.persist : tokenPersisted();
+                setToken(res.token, persist);
+                seedSession(res.token, res.user);
                 setOk("已更新");
                 setCurrentPassword("");
                 setNewPassword("");

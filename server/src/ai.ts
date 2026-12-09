@@ -12,6 +12,7 @@ import type { Db } from "./db.js";
 import type { AuthedRequest } from "./http.js";
 import { encryptText, decryptText } from "./crypto.js";
 import { WorkspaceError, sshMachine } from "./ssh.js";
+import { isContextOverflowError } from "./ai-context.js";
 import {
   withFiles,
   lockedWrite,
@@ -572,7 +573,7 @@ export async function streamModel(
         }
         case "response.output_item.done": {
           const item = event.item as { type?: string } | null;
-          if (!item || item.type === "function_call") return;
+          if (!item) return;
           if (Number.isInteger(event.output_index))
             output[event.output_index] = item;
           else output.push(item);
@@ -638,8 +639,39 @@ export async function streamModel(
       (response, request, resolve, reject) => {
         const status = response.statusCode ?? 500;
         if (status >= 300) {
-          request.destroy();
-          return reject(new WorkspaceError(502, `model_http_${status}`));
+          // Read up to 16 KiB of upstream error body internally to classify
+          // context-window overflows and rate limits without echoing raw upstream text.
+          const errStream = decodeBody(response) ?? response;
+          const errChunks: Buffer[] = [];
+          let errLen = 0;
+          let finishedErr = false;
+          const settleErr = () => {
+            if (finishedErr) return;
+            finishedErr = true;
+            request.destroy();
+            const rawErr = Buffer.concat(errChunks).toString("utf8");
+            if (isContextOverflowError(status, rawErr)) {
+              reject(new WorkspaceError(413, "ai_context_overflow"));
+              return;
+            }
+            reject(new WorkspaceError(502, `model_http_${status}`));
+          };
+          errStream.on("data", (chunk: Buffer) => {
+            if (finishedErr) return;
+            const take = Math.min(chunk.length, 16 * 1024 - errLen);
+            if (take > 0) {
+              errChunks.push(chunk.subarray(0, take));
+              errLen += take;
+            }
+            if (errLen >= 16 * 1024) {
+              if (errStream !== response && "destroy" in errStream && typeof errStream.destroy === "function")
+                errStream.destroy();
+              settleErr();
+            }
+          });
+          errStream.once("end", settleErr);
+          errStream.once("error", settleErr);
+          return;
         }
         const contentType = String(response.headers["content-type"] ?? "");
         let buffer = "";
@@ -687,6 +719,8 @@ export async function streamModel(
           body.on("data", (chunk: string) => {
             size += Buffer.byteLength(chunk);
             if (size > MODEL_STREAM_LIMIT) {
+              if (body !== response && "destroy" in body && typeof body.destroy === "function")
+                body.destroy();
               request.destroy();
               reject(new WorkspaceError(413, "model_response_too_large"));
               return;
@@ -705,6 +739,8 @@ export async function streamModel(
         body.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > MODEL_BODY_LIMIT) {
+            if (body !== response && "destroy" in body && typeof body.destroy === "function")
+              body.destroy();
             request.destroy();
             reject(new WorkspaceError(413, "model_response_too_large"));
           } else chunks.push(chunk);

@@ -143,16 +143,22 @@ export function LatencyChart({
           }
         }}
         onPointerMove={(e) => {
-          const box = e.currentTarget.getBoundingClientRect();
-          const x = ((e.clientX - box.left) / box.width) * width;
+          const svg = e.currentTarget;
+          const clientX = e.clientX;
+          if (!series.points.length) return;
+          const box = svg.getBoundingClientRect();
+          if (box.width <= 0) return;
+          const x = ((clientX - box.left) / box.width) * width;
           let nearest = 0;
-          for (let i = 1; i < series.points.length; i++)
-            if (
-              Math.abs(chart.x(series.points[i].at) - x) <
-              Math.abs(chart.x(series.points[nearest].at) - x)
-            )
+          let best = Math.abs(chart.x(series.points[0].at) - x);
+          for (let i = 1; i < series.points.length; i++) {
+            const dist = Math.abs(chart.x(series.points[i].at) - x);
+            if (dist < best) {
+              best = dist;
               nearest = i;
-          select(nearest);
+            }
+          }
+          if (nearest !== hover) select(nearest);
         }}
       >
         <defs>

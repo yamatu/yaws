@@ -32,6 +32,10 @@ export function ttlStore<V>(ttlMs: number) {
       cached = value;
       cachedAt = Date.now();
     },
+    clear() {
+      cached = undefined;
+      cachedAt = 0;
+    },
   };
 }
 
@@ -52,6 +56,9 @@ export function ttlKeyedStore<K, V>(ttlMs: number, maxEntries: number) {
         if (oldest === undefined) break;
         store.delete(oldest);
       }
+    },
+    clear() {
+      store.clear();
     },
   };
 }

@@ -9,13 +9,19 @@ const DEFAULT_EMAIL = "yamatu@qq.com";
 // acme.sh 3.x defaults to ZeroSSL, which needs EAB registration and a separate
 // account; the product promises Let's Encrypt, so ask for it explicitly.
 const DEFAULT_CA_SERVER = "letsencrypt";
+const CA_SERVER_RE = /^(?:[a-z0-9][a-z0-9._-]{0,40}|https:\/\/[^\s"'`<>\\]{4,190})$/i;
 const CertConfig = z.object({
   email: z.string().email().max(320).optional(),
   cfToken: z.string().max(512).optional(),
   cfAccountId: z.string().max(128).optional(),
   cfKey: z.string().max(512).optional(),
   cfEmail: z.string().email().max(320).optional(),
-  caServer: z.string().max(200).optional(),
+  caServer: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((v) => v === "" || CA_SERVER_RE.test(v), "bad_ca_server")
+    .optional(),
   useServerCreds: z.boolean().optional(),
   autoRenew: z.boolean().optional(),
   autoRenewDays: z.number().int().min(1).max(90).optional(),
@@ -99,17 +105,44 @@ function configSecrets(db: Db, secret: string, env: CertSettings) {
   }
 }
 
+const MAX_EXEC_OUTPUT = 2 * 1024 * 1024;
+const busyMachines = new Set<number>();
+
+async function withMachineLock<T>(id: number, fn: () => Promise<T>): Promise<T> {
+  if (busyMachines.has(id)) throw new WorkspaceError(409, "certificate_busy");
+  busyMachines.add(id);
+  try {
+    return await fn();
+  } finally {
+    busyMachines.delete(id);
+  }
+}
+
+function appendBounded(current: string, chunk: string, limit = MAX_EXEC_OUTPUT): string {
+  const next = current + chunk;
+  if (next.length <= limit) return next;
+  const head = Math.floor(limit * 0.25);
+  const tail = limit - head - 32;
+  return `${next.slice(0, head)}\n...[truncated]...\n${next.slice(-tail)}`;
+}
+
 // timeoutMs > 0 guards against remote shells that never close the exec channel
 // (network black holes, hung sudo prompts); 0 means wait indefinitely, which the
 // renewal flow relies on because acme.sh DNS validation can take minutes.
-function exec(client: any, command: string, timeoutMs = 0): Promise<ExecResult> {
+function exec(client: any, command: string, timeoutMs = 0, stdin?: string): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const done = (error?: unknown, result?: ExecResult) => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
       if (error) reject(error); else resolve(result!);
     };
     const timer = timeoutMs > 0
-      ? setTimeout(() => done(new WorkspaceError(504, "ssh_exec_timeout")), timeoutMs)
+      ? setTimeout(() => {
+          try { client.destroy?.(); } catch {}
+          done(new WorkspaceError(504, "ssh_exec_timeout"));
+        }, timeoutMs)
       : null;
     try {
       client.exec(command, (error: Error | undefined, stream: any) => {
@@ -119,10 +152,17 @@ function exec(client: any, command: string, timeoutMs = 0): Promise<ExecResult> 
           return done(new WorkspaceError(502, `ssh_exec_failed:${String(error.message || "exec rejected").slice(-300)}`));
         }
         let stdout = "", stderr = "";
-        stream.on("data", (b: Buffer) => { stdout += b.toString(); });
-        stream.stderr.on("data", (b: Buffer) => { stderr += b.toString(); });
+        stream.on("data", (b: Buffer) => { stdout = appendBounded(stdout, b.toString()); });
+        stream.stderr.on("data", (b: Buffer) => { stderr = appendBounded(stderr, b.toString()); });
         stream.on("error", (e: Error) => done(new WorkspaceError(502, `ssh_exec_failed:${String(e.message || "stream error").slice(-300)}`)));
         stream.on("close", (code: number) => done(undefined, { stdout, stderr, code: Number(code ?? 0) }));
+        if (stdin !== undefined) {
+          try {
+            stream.end(stdin);
+          } catch {
+            // Stream may have closed early in error/mock cases.
+          }
+        }
       });
     } catch (e) {
       // ssh2 throws synchronously ("Not connected") when the socket died between
@@ -156,7 +196,10 @@ function cfg(db: Db, secret: string, env: CertSettings) {
     cfAccountId: useServerCreds ? "" : setting(db, "cert_cf_account_id") || env.CF_Account_ID || "",
     cfKey: useServerCreds ? "" : cfKey,
     cfEmail: useServerCreds ? "" : setting(db, "cert_cf_email") || env.CF_Email || "",
-    caServer: setting(db, "cert_ca_server") || env.CERT_CA_SERVER || DEFAULT_CA_SERVER,
+    caServer: (() => {
+      const raw = (setting(db, "cert_ca_server") || env.CERT_CA_SERVER || DEFAULT_CA_SERVER).trim();
+      return CA_SERVER_RE.test(raw) ? raw : DEFAULT_CA_SERVER;
+    })(),
     useServerCreds,
     hasToken: !!cfToken,
     hasKey: !!cfKey,
@@ -287,7 +330,7 @@ for conf in /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enab
   grep -hE '^[[:space:]]*ssl_certificate(_key)?[[:space:]]+' "$conf" 2>/dev/null | awk '{ gsub(";", "", $2); gsub("\\\"", "", $2); print $2 }' >> "$list"
 done
 
-for dir in /etc/nginx /etc/ssl /etc/pki /etc/letsencrypt /etc/apache2 /etc/httpd /usr/local/nginx /usr/local/openresty /usr/local/lsws /usr/share/nginx /www/server/panel/vhost/cert /www/server/panel/vhost/ssl /www/server/panel/vhost/letsencrypt /www/server/panel/ssl /opt/1panel /opt/cert /root/.acme.sh /home; do
+for dir in /etc/nginx /etc/ssl /etc/pki /etc/letsencrypt /etc/apache2 /etc/httpd /usr/local/nginx /usr/local/openresty /usr/local/lsws /usr/share/nginx /www/server/panel/vhost/cert /www/server/panel/vhost/ssl /www/server/panel/vhost/letsencrypt /www/server/panel/ssl /opt/1panel /opt/cert /root/.acme.sh; do
   [ -d "$dir" ] || continue
   run find "$dir" -xdev -type f \\( -iname '*.pem' -o -iname '*.crt' -o -iname '*.cer' \\) -print 2>/dev/null >> "$list"
 done
@@ -383,15 +426,16 @@ function credentialVars(c: Credentials) {
   return vars;
 }
 
-// The script must run as root, or through `sudo -n` when the SSH user is not
-// root but has passwordless sudo (the usual way to reach /etc/nginx).
-function withCredentials(script: string, c: Credentials) {
+// The script (including any Cloudflare credentials) is streamed over stdin to
+// `sh -s` instead of placed in `sudo -n env ...` argv, so tokens never appear in
+// remote `ps` output or sudo audit logs.
+function credentialScript(script: string, c: Credentials) {
   const vars = credentialVars(c);
-  const prefix = vars.length ? `${vars.join(" ")} ` : "";
-  const direct = `${prefix}sh -c ${shellQuote(script)}`;
-  const viaSudo = vars.length ? `sudo -n env ${prefix}sh -c ${shellQuote(script)}` : `sudo -n sh -c ${shellQuote(script)}`;
-  return `if [ "$(id -u)" = "0" ]; then ${direct}; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then ${viaSudo}; else ${direct}; fi`;
+  if (!vars.length) return script;
+  return `${vars.map((v) => `export ${v}`).join("\n")}\n${script}`;
 }
+
+const RUN_ROOT_SHELL = `if [ "$(id -u)" = "0" ]; then sh -s; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then sudo -n sh -s; else sh -s; fi`;
 
 function asRoot(command: string) {
   return `if [ "$(id -u)" = "0" ]; then ${command}; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then sudo -n ${command}; else ${command}; fi`;
@@ -464,7 +508,8 @@ function storeCertificate(db: Db, machineId: number, row: { path: string; keyPat
 
 // Shared by the renew endpoint, the scheduler and the manual issue form.
 async function runAcme(client: any, t: AcmeTarget, c: Credentials, failureCode: string) {
-  const result = await exec(client, withCredentials(acmeScript(t), c), 300_000);
+  const payload = credentialScript(acmeScript(t), c);
+  const result = await exec(client, RUN_ROOT_SHELL, 300_000, `${payload}\n`);
   if (result.code !== 0)
     throw new WorkspaceError(502, `${failureCode}:${acmeFailureDetail(result, [c.cfToken, c.cfKey])}`);
   const probe = await exec(client, certProbeCommand(t.certPath), 30_000);
@@ -474,16 +519,22 @@ async function runAcme(client: any, t: AcmeTarget, c: Credentials, failureCode: 
 async function renewStoredCertificate(db: Db, secret: string, env: CertSettings, id: number, row: any) {
   const c = cfg(db, secret, env);
   if (!c.configured) throw new WorkspaceError(409, "cloudflare_not_configured");
-  const domains: string[] = parseDomains(row.domains);
-  if (!domains.length || !row.key_path) throw new WorkspaceError(409, "certificate_key_not_found");
-  const client = await connectMachine(db, id, secret);
-  try {
-    const issued = await runAcme(client, { domains, certPath: row.cert_path, keyPath: row.key_path, email: c.email, force: false, reload: true, caServer: c.caServer }, c, "certificate_renew_failed");
-    // acme.sh installed a new file, so the stored expiry is stale until the next
-    // scan; re-read it now or the scheduler keeps re-renewing the same row.
-    db.prepare("UPDATE certificate_inventory SET last_renew_at=?,last_error='',status='ok',expires_at=COALESCE(?,expires_at),domains=? WHERE id=?")
-      .run(Date.now(), issued.expiresAt, JSON.stringify(issued.domains.length ? issued.domains : domains), row.id);
-  } finally { client.end(); }
+  const rawDomains = parseDomains(row.domains);
+  if (!rawDomains.length || !row.key_path) throw new WorkspaceError(409, "certificate_key_not_found");
+  const domains = normalizeDomains(rawDomains);
+  const certPath = normalizePath(String(row.cert_path ?? ""), "cert");
+  const keyPath = normalizePath(String(row.key_path ?? ""), "key");
+  if (certPath === keyPath) throw new WorkspaceError(400, "cert_and_key_same_path");
+  return withMachineLock(id, async () => {
+    const client = await connectMachine(db, id, secret);
+    try {
+      const issued = await runAcme(client, { domains, certPath, keyPath, email: c.email, force: false, reload: true, caServer: c.caServer }, c, "certificate_renew_failed");
+      // acme.sh installed a new file, so the stored expiry is stale until the next
+      // scan; re-read it now or the scheduler keeps re-renewing the same row.
+      db.prepare("UPDATE certificate_inventory SET last_renew_at=?,last_error='',status='ok',expires_at=COALESCE(?,expires_at),domains=? WHERE id=?")
+        .run(Date.now(), issued.expiresAt, JSON.stringify(issued.domains.length ? issued.domains : domains), row.id);
+    } finally { client.end(); }
+  });
 }
 
 export function certificateRouter(db: Db, secret: string, env: CertSettings) {
@@ -545,37 +596,39 @@ export function certificateRouter(db: Db, secret: string, env: CertSettings) {
   router.post("/machine/:machineId/scan", async (req, res, next) => {
     const id = machineId(req); let client: any;
     try {
-      client = await connectMachine(db, id, secret);
-      const result = await exec(client, `if command -v timeout >/dev/null 2>&1; then timeout 120s sh -c ${shellQuote(SCAN_SCRIPT)}; else sh -c ${shellQuote(SCAN_SCRIPT)}; fi`, 150_000);
-      client.end();
-      // timeout(1) reports a killed remote script with exit code 124; partial
-      // output from an interrupted scan must not be stored or pruned against.
-      if (result.code === 124) throw new WorkspaceError(504, "certificate_scan_timeout");
-      if (result.code !== 0 && !result.stdout) throw new WorkspaceError(502, `certificate_scan_failed:${(result.stderr || "remote scan failed").slice(-1000)}`);
-      const parsed = parseScan(result.stdout);
-      const rows = parsed.rows;
-      const existing = db.prepare("SELECT cert_path, ignored_at FROM certificate_inventory WHERE machine_id=?").all(id) as Array<{ cert_path: string; ignored_at: number }>;
-      const seen = new Set(existing.map((r) => r.cert_path));
-      // A path the operator deleted must not be counted as "新增/更新": it is
-      // stored again (so a later restore has fresh data) but stays hidden.
-      const hidden = new Set(existing.filter((r) => r.ignored_at).map((r) => r.cert_path));
-      let added = 0, updated = 0, ignored = 0;
-      for (const r of rows) { if (hidden.has(r.path)) ignored++; else if (seen.has(r.path)) updated++; else added++; }
-      let pruned = 0;
-      const tx = db.transaction(() => {
-        for (const r of rows) storeCertificate(db, id, r);
-        // Only a completed scan that still found certificates may remove
-        // entries; a transient failure must not wipe the inventory.
-        if (result.code === 0 && rows.length) {
-          const placeholders = rows.map(() => "?").join(",");
-          pruned = db.prepare(`DELETE FROM certificate_inventory WHERE machine_id=? AND cert_path NOT IN (${placeholders})`).run(id, ...rows.map((r) => r.path)).changes;
-        }
-      });
-      tx();
-      res.json({
-        ok: true, found: rows.length, added, updated, pruned, ignored, duplicates: parsed.duplicates,
-        certificates: rows, info: parsed.info,
-        warning: rows.length === 0 ? "未发现可解析证书。请确认 SSH 用户可读取证书目录，且服务器安装 openssl；如果 Nginx 使用自定义路径，请检查 nginx -T 权限。" : undefined,
+      await withMachineLock(id, async () => {
+        client = await connectMachine(db, id, secret);
+        const result = await exec(client, `if command -v timeout >/dev/null 2>&1; then timeout 120s sh -c ${shellQuote(SCAN_SCRIPT)}; else sh -c ${shellQuote(SCAN_SCRIPT)}; fi`, 150_000);
+        client.end();
+        // timeout(1) reports a killed remote script with exit code 124; partial
+        // output from an interrupted scan must not be stored or pruned against.
+        if (result.code === 124) throw new WorkspaceError(504, "certificate_scan_timeout");
+        if (result.code !== 0 && !result.stdout) throw new WorkspaceError(502, `certificate_scan_failed:${(result.stderr || "remote scan failed").slice(-1000)}`);
+        const parsed = parseScan(result.stdout);
+        const rows = parsed.rows;
+        const existing = db.prepare("SELECT cert_path, ignored_at FROM certificate_inventory WHERE machine_id=?").all(id) as Array<{ cert_path: string; ignored_at: number }>;
+        const seen = new Set(existing.map((r) => r.cert_path));
+        // A path the operator deleted must not be counted as "新增/更新": it is
+        // stored again (so a later restore has fresh data) but stays hidden.
+        const hidden = new Set(existing.filter((r) => r.ignored_at).map((r) => r.cert_path));
+        let added = 0, updated = 0, ignored = 0;
+        for (const r of rows) { if (hidden.has(r.path)) ignored++; else if (seen.has(r.path)) updated++; else added++; }
+        let pruned = 0;
+        const tx = db.transaction(() => {
+          for (const r of rows) storeCertificate(db, id, r);
+          // Only a completed scan that still found certificates may remove
+          // entries; a transient failure must not wipe the inventory.
+          if (result.code === 0 && rows.length) {
+            const placeholders = rows.map(() => "?").join(",");
+            pruned = db.prepare(`DELETE FROM certificate_inventory WHERE machine_id=? AND cert_path NOT IN (${placeholders})`).run(id, ...rows.map((r) => r.path)).changes;
+          }
+        });
+        tx();
+        res.json({
+          ok: true, found: rows.length, added, updated, pruned, ignored, duplicates: parsed.duplicates,
+          certificates: rows, info: parsed.info,
+          warning: rows.length === 0 ? "未发现可解析证书。请确认 SSH 用户可读取证书目录，且服务器安装 openssl；如果 Nginx 使用自定义路径，请检查 nginx -T 权限。" : undefined,
+        });
       });
     } catch (e) { try { client?.end(); } catch {} next(phaseError("scan", e, configSecrets(db, secret, env))); }
   });
@@ -609,8 +662,10 @@ export function certificateRouter(db: Db, secret: string, env: CertSettings) {
       // even when no API token is configured yet.
       if (!c.configured) throw new WorkspaceError(409, "cloudflare_not_configured");
       const reload = parsed.data.reload !== false;
-      client = await connectMachine(db, id, secret);
-      const issued = await runAcme(client, { domains, certPath, keyPath, email: c.email, force: parsed.data.force !== false, reload, caServer: c.caServer }, c, "certificate_issue_failed");
+      const issued = await withMachineLock(id, async () => {
+        client = await connectMachine(db, id, secret);
+        return runAcme(client, { domains, certPath, keyPath, email: c.email, force: parsed.data.force !== false, reload, caServer: c.caServer }, c, "certificate_issue_failed");
+      });
       const finalDomains = issued.domains.length ? issued.domains : domains;
       storeCertificate(db, id, { path: certPath, keyPath, domains: finalDomains, expiresAt: issued.expiresAt, issuer: "" }, { revive: true });
       res.json({ ok: true, certPath, keyPath, domains: finalDomains, expiresAt: issued.expiresAt, reloaded: reload });

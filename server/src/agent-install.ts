@@ -57,26 +57,38 @@ function machineForInstall(db: Db, id: number): MachineRow {
   return row;
 }
 
+function sanitizeHost(raw: string): string {
+  const host = raw.trim();
+  return /^[A-Za-z0-9._:\[\]-]+$/.test(host) ? host : "";
+}
+
 /**
  * The address the target itself uses to reach the panel (`agent_ws_url`), not
  * the address the operator's browser used: the machine was configured with the
  * one that works from its own network.
  */
-export function controllerBaseFor(req: Request, machine: MachineRow): string {
+export function controllerBaseFor(req: Request, machine: MachineRow, publicBaseUrl = ""): string {
   const configured = httpBaseFromWs(machine.agent_ws_url ?? "");
   if (configured) return configured;
-  const proto = req.get("x-forwarded-proto")?.split(",")[0]?.trim() || req.protocol || "http";
-  const host = req.get("x-forwarded-host")?.split(",")[0]?.trim() || req.get("host") || "";
+  if (publicBaseUrl) return publicBaseUrl.replace(/\/+$/, "");
+  const proto = req.protocol === "https" ? "https" : "http";
+  const host = sanitizeHost(req.get("host") || "");
   return host ? `${proto}://${host}` : "";
 }
 
 /** Last resort agent address when the machine row has none yet. */
-function agentWsUrlFor(req: Request): string {
-  const proto =
-    req.get("x-forwarded-proto")?.split(",")[0]?.trim() || req.protocol || "http";
-  const host =
-    req.get("x-forwarded-host")?.split(",")[0]?.trim() || req.get("host") || "localhost:3001";
-  return `${proto.toLowerCase() === "https" ? "wss" : "ws"}://${host}/ws/agent`;
+function agentWsUrlFor(req: Request, publicBaseUrl = ""): string {
+  if (publicBaseUrl) {
+    try {
+      const u = new URL(publicBaseUrl);
+      return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}${u.pathname.replace(/\/+$/, "")}/ws/agent`;
+    } catch {
+      // fall through
+    }
+  }
+  const proto = req.protocol === "https" ? "wss" : "ws";
+  const host = sanitizeHost(req.get("host") || "") || "localhost:3001";
+  return `${proto}://${host}/ws/agent`;
 }
 
 export function renderMachineInstallScript(opts: {
@@ -92,12 +104,12 @@ export function renderMachineInstallScript(opts: {
   const plan = agentSourcePlan({
     env: opts.env,
     channel: opts.channel,
-    controllerBase: controllerBaseFor(opts.req, machine),
+    controllerBase: controllerBaseFor(opts.req, machine, opts.env.PUBLIC_BASE_URL),
     targetVersion: bundled.version,
   });
   const script = renderInstallScript({
     machineId: machine.id,
-    wsUrl: machine.agent_ws_url || agentWsUrlFor(opts.req),
+    wsUrl: machine.agent_ws_url || agentWsUrlFor(opts.req, opts.env.PUBLIC_BASE_URL),
     key: decryptText(machine.agent_key_enc, opts.secret),
     intervalSec: machine.interval_sec,
     order: plan.order,
@@ -219,7 +231,7 @@ export function agentInstallRouter(db: Db, secret: string, env: Env) {
     const plan = agentSourcePlan({
       env,
       channel,
-      controllerBase: controllerBaseFor(req, machine),
+      controllerBase: controllerBaseFor(req, machine, env.PUBLIC_BASE_URL),
       targetVersion: bundled.version,
     });
     const ssh = sshMachine(db, id);

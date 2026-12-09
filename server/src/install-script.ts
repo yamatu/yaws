@@ -53,9 +53,9 @@ if [ "\${EUID:-\$(id -u)}" -ne 0 ]; then
   # the panel's one-click install have no terminal, so sudo must not prompt.
   if command -v sudo >/dev/null 2>&1 && [ -f "\$0" ]; then
     if [ -t 0 ]; then
-      exec sudo -E bash "\$0" "\$@"
+      exec sudo bash "\$0" "\$@"
     fi
-    exec sudo -n -E bash "\$0" "\$@"
+    exec sudo -n bash "\$0" "\$@"
   fi
   echo "This installer has to run as root." >&2
   echo "Save it first, then run: sudo bash <file> [--force]" >&2
@@ -112,7 +112,10 @@ have() { command -v "\$1" >/dev/null 2>&1; }
 fetch() {
   # fetch <url> <file>
   if have curl; then
-    curl -fsSL --connect-timeout 10 --max-time 600 "\$1" -o "\$2" 2>/dev/null
+    case "\$1" in
+      https://*) curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 600 "\$1" -o "\$2" 2>/dev/null ;;
+      *) curl -fsSL --proto '=http,https' --proto-redir '=http,https' --connect-timeout 10 --max-time 600 "\$1" -o "\$2" 2>/dev/null ;;
+    esac
   elif have wget; then
     wget -q -T 30 -O "\$2" "\$1" 2>/dev/null
   else
@@ -125,7 +128,7 @@ fetch_api() {
   # Release metadata only: a failure means "this source is unusable", never a
   # hard error, so one blocked provider cannot stop the install.
   if have curl; then
-    curl -fsSL --connect-timeout 5 --max-time 20 -H 'User-Agent: yaws-installer' "\$1" 2>/dev/null
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 -H 'User-Agent: yaws-installer' "\$1" 2>/dev/null
   elif have wget; then
     wget -q -T 15 -O - "\$1" 2>/dev/null
   fi
@@ -133,7 +136,11 @@ fetch_api() {
 }
 
 json_tag() {
-  printf '%s' "\$1" | tr -d '\\r' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n1
+  tag="\$(printf '%s' "\$1" | tr -d '\\r' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n1)"
+  case "\$tag" in
+    ""|*[^A-Za-z0-9._+-]*|*..*) return 1 ;;
+  esac
+  printf '%s' "\$tag"
 }
 
 # A captive portal or a wrong architecture must never end up in /usr/local/bin:
@@ -144,18 +151,25 @@ usable() {
   "\$1" -version >/dev/null 2>&1
 }
 
-# Verify against a published SHA256SUMS file. A missing file or a missing entry
-# is not fatal (old releases, mirrors), a mismatch is.
+# Verify against a published SHA256SUMS file.
+# Pass "required" as $4 when the source guarantees checksums (controller).
 verify() {
-  # verify <file> <checksums> <asset>
-  [ -s "\$2" ] || return 0
+  # verify <file> <checksums> <asset> [required]
+  if [ ! -s "\$2" ]; then
+    [ "\${4:-}" = "required" ] && { echo "    missing checksum file" >&2; return 1; }
+    return 0
+  fi
   expected="\$(awk -v a="\$3" '{ for (i = 1; i <= NF; i++) if (\$i == a || \$i == "*" a) { print \$1; exit } }' "\$2" 2>/dev/null)"
-  [ -n "\$expected" ] || return 0
+  if [ -z "\$expected" ]; then
+    [ "\${4:-}" = "required" ] && { echo "    checksum entry missing for \$3" >&2; return 1; }
+    return 0
+  fi
   if have sha256sum; then
     actual="\$(sha256sum "\$1" | awk '{print \$1}')"
   elif have shasum; then
     actual="\$(shasum -a 256 "\$1" | awk '{print \$1}')"
   else
+    [ "\${4:-}" = "required" ] && { echo "    sha256 tool unavailable" >&2; return 1; }
     return 0
   fi
   if [ "\$actual" != "\$expected" ]; then
@@ -191,8 +205,9 @@ try_source() {
     url="\$CONTROLLER_BASE/api/agent/binary/\$ASSET"
     echo "  - 主控自带: \$url"
     fetch "\$url" "\$TMP/dl" || { echo "    download failed" >&2; return 1; }
-    fetch "\$url.sha256" "\$TMP/SHA256SUMS" || true
-    verify "\$TMP/dl" "\$TMP/SHA256SUMS" "\$ASSET" || return 1
+    rm -f "\$TMP/SHA256SUMS"
+    fetch "\$url.sha256" "\$TMP/SHA256SUMS" || { echo "    checksum download failed" >&2; return 1; }
+    verify "\$TMP/dl" "\$TMP/SHA256SUMS" "\$ASSET" required || return 1
   else
     base=""
     if ! base="\$(latest_base "\$1")"; then
@@ -202,6 +217,7 @@ try_source() {
     url="\$base/\$ASSET"
     echo "  - \$1: \$url"
     fetch "\$url" "\$TMP/dl" || { echo "    download failed" >&2; return 1; }
+    rm -f "\$TMP/SHA256SUMS"
     fetch "\$base/SHA256SUMS" "\$TMP/SHA256SUMS" || true
     verify "\$TMP/dl" "\$TMP/SHA256SUMS" "\$ASSET" || return 1
   fi

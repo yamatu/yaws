@@ -8,6 +8,8 @@ export type JwtUser = {
   username: string;
   role: string;
   version?: number;
+  /** Whether the operator asked to stay signed in across browser restarts. */
+  persist?: boolean;
   /** Issued-at / expiry, as set by `jwt.sign`. */
   iat?: number;
   exp?: number;
@@ -45,8 +47,17 @@ export async function verifyAgentKey(agentKey: string, storedHash: string, secre
   return crypto.timingSafeEqual(Buffer.from(expectedHex, "hex"), Buffer.from(actualHex, "hex"));
 }
 
-export function signToken(payload: JwtUser, secret: string) {
-  return jwt.sign(payload, secret, { algorithm: "HS256", expiresIn: TOKEN_TTL_SEC });
+export function signToken(payload: JwtUser, secret: string, expiresIn: number = TOKEN_TTL_SEC) {
+  // Explicitly pick claims so re-signing an existing JwtUser (which carries
+  // `iat`/`exp`) never collides with `expiresIn`.
+  const claims: Record<string, unknown> = {
+    id: payload.id,
+    username: payload.username,
+    role: payload.role,
+    version: payload.version ?? 0,
+  };
+  if (typeof payload.persist === "boolean") claims.persist = payload.persist;
+  return jwt.sign(claims, secret, { algorithm: "HS256", expiresIn });
 }
 
 export function verifyToken(token: string, secret: string): JwtUser {
@@ -73,6 +84,7 @@ const JwtUserSchema = z.object({
   username: z.string().min(1),
   role: z.string().min(1),
   version: z.number().int().nonnegative().default(0),
+  persist: z.boolean().optional(),
   iat: z.number().optional(),
   exp: z.number().optional(),
 });

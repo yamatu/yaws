@@ -2,9 +2,15 @@ services:
   yaws:
     build: .
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
     environment:
       PORT: "3001"
+      NODE_OPTIONS: "${NODE_OPTIONS:---max-old-space-size=416}"
       DATABASE_PATH: "../data/yaws.sqlite"
       JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET in .env}"
       BOOTSTRAP_TOKEN: "${BOOTSTRAP_TOKEN:-}"
@@ -14,7 +20,10 @@ services:
       CORS_ORIGIN: "${CORS_ORIGIN:-}"
       # Reverse proxy hops in front of the app (1 = documented Nginx setup, 0 = direct).
       TRUST_PROXY: "${TRUST_PROXY:-1}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      PUBLIC_DASHBOARD_ENABLED: "${PUBLIC_DASHBOARD_ENABLED:-1}"
       METRICS_RETENTION_DAYS: "30"
+      METRICS_RAW_RETENTION_HOURS: "${METRICS_RAW_RETENTION_HOURS:-48}"
       METRICS_PRUNE_INTERVAL_MIN: "10"
       ADMIN_RESTORE_MAX_MB: "2048"
       # Optional telegram bot notifications:
@@ -23,6 +32,10 @@ services:
       AGENT_GITHUB_REPO: "yamatu/yaws"
       # Optional override:
       # AGENT_RELEASE_BASE_URL: "https://github.com/OWNER/REPO/releases/latest/download"
+      # Optional Google Antigravity OAuth overrides (defaults to built-in pi client):
+      ANTIGRAVITY_OAUTH_CLIENT_ID: "${ANTIGRAVITY_OAUTH_CLIENT_ID:-}"
+      ANTIGRAVITY_OAUTH_CLIENT_SECRET: "${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}"
+      PI_AI_ANTIGRAVITY_VERSION: "${PI_AI_ANTIGRAVITY_VERSION:-}"
       CERT_EMAIL: "${CERT_EMAIL:-yamatu@qq.com}"
       CF_Token: "${CF_Token:-}"
       CF_Account_ID: "${CF_Account_ID:-}"

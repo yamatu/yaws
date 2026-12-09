@@ -1,4 +1,4 @@
-import express, {
+import {
   Router,
   type Request,
   type Response,
@@ -7,7 +7,7 @@ import express, {
 import { z } from "zod";
 import type { Db } from "./db.js";
 import type { AuthedRequest } from "./http.js";
-import { address, inspectMachine, sshMachine, WorkspaceError } from "./ssh.js";
+import { address, inspectMachine, preflightMachine, sshMachine, WorkspaceError } from "./ssh.js";
 import {
   withFiles,
   lockedWrite,
@@ -90,8 +90,21 @@ export function workspaceRouter(db: Db, secret: string) {
           address: address(machine),
           // Read over the machine's relays when it has any, otherwise the
           // fingerprint of an internal host could never be trusted.
-          fingerprint: await inspectMachine(db, id(req), secret),
+          fingerprint: await inspectMachine(db, id(req), secret, requestSignal(res)),
         });
+      } finally {
+        inspections.delete(id(req));
+      }
+    }),
+  );
+  router.post(
+    "/ssh/test",
+    route(async (req, res) => {
+      if (inspections.has(id(req)) || inspections.size >= 4)
+        throw new WorkspaceError(429, "workspace_busy");
+      inspections.add(id(req));
+      try {
+        res.json(await preflightMachine(db, id(req), secret, requestSignal(res)));
       } finally {
         inspections.delete(id(req));
       }
@@ -276,12 +289,15 @@ export function workspaceRouter(db: Db, secret: string) {
   );
   router.post(
     "/upload",
-    express.raw({ type: "application/octet-stream", limit: FILE_LIMIT }),
     route(async (req, res) => {
       const target = remotePath(z.string().parse(req.query.path));
-      if (!Buffer.isBuffer(req.body))
+      const overwrite = req.query.overwrite === "1" || req.query.overwrite === "true";
+      const contentType = String(req.header("content-type") ?? "").toLowerCase();
+      if (!contentType.startsWith("application/octet-stream"))
         throw new WorkspaceError(400, "binary_body_required");
-      const data: Buffer = req.body;
+      const declaredLength = Number(req.header("content-length") ?? "0");
+      if (Number.isFinite(declaredLength) && declaredLength > FILE_LIMIT)
+        throw new WorkspaceError(413, "file_too_large");
       const result = await withFiles(
         db,
         id(req),
@@ -289,7 +305,7 @@ export function workspaceRouter(db: Db, secret: string) {
         async (files) => {
           const actual = await files.confined("/", target, true);
           return lockedWrite(id(req), actual, () =>
-            files.write(actual, data, null),
+            files.writeStream(actual, req, { overwrite, limit: FILE_LIMIT }),
           );
         },
         requestSignal(res),
@@ -303,20 +319,27 @@ export function workspaceRouter(db: Db, secret: string) {
     "/download",
     route(async (req, res) => {
       const target = remotePath(z.string().parse(req.query.path));
-      const file = await withFiles(
+      await withFiles(
         db,
         id(req),
         secret,
-        (files) => files.read(target, FILE_LIMIT),
+        (files) =>
+          files.readToStream(
+            target,
+            ({ size }) => {
+              res.setHeader("content-type", "application/octet-stream");
+              res.setHeader("content-length", String(size));
+              res.setHeader(
+                "content-disposition",
+                `attachment; filename*=UTF-8''${encodeURIComponent(target.split("/").pop() ?? "download")}`,
+              );
+              return res;
+            },
+            FILE_LIMIT,
+          ),
         requestSignal(res),
         TRANSFER_TIMEOUT,
       );
-      res.setHeader("content-type", "application/octet-stream");
-      res.setHeader(
-        "content-disposition",
-        `attachment; filename*=UTF-8''${encodeURIComponent(target.split("/").pop() ?? "download")}`,
-      );
-      res.send(file.data);
     }),
   );
   router.get("/audit", (req, res) =>

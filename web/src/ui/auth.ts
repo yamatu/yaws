@@ -45,15 +45,28 @@ function read(key: string): string | null {
 
 function write(key: string, value: string, persist: boolean) {
   const target = persist ? "localStorage" : "sessionStorage";
-  for (const name of ["localStorage", "sessionStorage"] as const) {
-    try {
-      const store = globalThis[name];
-      if (!store) continue;
-      if (name === target) store.setItem(key, value);
-      else store.removeItem(key);
-    } catch {
-      // ignore: keep the other store in sync if one of them is unavailable
+  const other = persist ? "sessionStorage" : "localStorage";
+  let wrotePrimary = false;
+  try {
+    const store = globalThis[target];
+    if (store) {
+      store.setItem(key, value);
+      wrotePrimary = true;
     }
+  } catch {
+    // Primary store unavailable (quota / privacy mode) — fall back to the other store below.
+  }
+  try {
+    const store = globalThis[other];
+    if (!store) return;
+    if (wrotePrimary) {
+      store.removeItem(key);
+    } else if (persist) {
+      // Never drop a login completely just because localStorage threw.
+      store.setItem(key, value);
+    }
+  } catch {
+    // ignore: keep the primary store if the fallback is unavailable
   }
 }
 

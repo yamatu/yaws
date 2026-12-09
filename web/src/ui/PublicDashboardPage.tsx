@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch, type PublicMachine } from "./api";
 import { getToken } from "./auth";
+import { loadSession } from "./session";
 import { cycleLabel, daysLeft, fmtTime, formatBps, formatBytes, pct } from "./format";
 import { fractionLevel, meterValue } from "./serverStats";
 import { UsageMeter } from "./UsageMeter";
@@ -22,11 +23,34 @@ export function PublicDashboardPage() {
   });
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [groupKey, setGroupKey] = useState<GroupKey>(() => localStorage.getItem("yaws_public_group") || "__all__");
+  const [signedIn, setSignedIn] = useState(() => Boolean(getToken()));
 
   useEffect(() => {
     let alive = true;
+    const sync = () => setSignedIn(Boolean(getToken()));
+    window.addEventListener("storage", sync);
+    loadSession({ allowCookieRestore: true, silent: true })
+      .then(() => {
+        if (alive) setSignedIn(true);
+      })
+      .catch((e: any) => {
+        if (alive && (e?.status === 401 || e?.message === "missing_token")) {
+          setSignedIn(Boolean(getToken()));
+        }
+      });
+    return () => {
+      alive = false;
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    let loading = false;
     const ac = new AbortController();
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
         const res = await apiFetch<{ machines: PublicMachine[] }>("/api/public/summary", { signal: ac.signal });
         if (!alive) return;
@@ -55,16 +79,25 @@ export function PublicDashboardPage() {
         setMachines(res.machines);
         setError(null);
       } catch (e: any) {
-        if (!alive) return;
+        if (!alive || ac.signal.aborted) return;
         setError(e?.message ?? "加载失败");
+      } finally {
+        loading = false;
       }
     }
-    load();
-    const t = setInterval(load, 5000);
+    void load();
+    const t = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 5000);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       ac.abort();
-      clearInterval(t);
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -126,8 +159,8 @@ export function PublicDashboardPage() {
             列表
           </button>
         </div>
-        <Link className="yaws-btn" to={getToken() ? "/app" : "/login"}>
-          {getToken() ? "进入后台" : "登录后台"}
+        <Link className="yaws-btn" to={signedIn ? "/app" : "/login"}>
+          {signedIn ? "进入后台" : "登录后台"}
         </Link>
       </div>
 

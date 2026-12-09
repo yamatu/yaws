@@ -4,7 +4,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
 import type { JwtUser } from "./auth.js";
-import { connectMachine, displayAddress, sshMachine } from "./ssh.js";
+import { connectMachine, displayAddress, sshChain, sshMachine, WorkspaceError } from "./ssh.js";
 
 const Message = z.discriminatedUnion("type", [
   z.object({
@@ -30,6 +30,7 @@ export type TerminalSession = {
   ws: WebSocket;
   close: (reason: string) => void;
   machineId: number;
+  viaIds?: number[];
   userId: number;
 };
 
@@ -53,7 +54,11 @@ export function terminalSocket(
   const send = (value: unknown) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
   };
-  const finish = (reason: string, failed = false) => {
+  const finish = (
+    reason: string,
+    failed = false,
+    meta?: { hopId?: number; hopName?: string },
+  ) => {
     if (finished) return;
     finished = true;
     clearTimeout(connectTimer);
@@ -70,10 +75,15 @@ export function terminalSocket(
           "UPDATE ssh_sessions SET ended_at = ?, status = ?, reason = ? WHERE id = ? AND ended_at IS NULL",
         ).run(Date.now(), failed ? "error" : "closed", reason, sessionId);
     }
-    send({ type: failed ? "error" : "exit", error: reason });
+    send({
+      type: failed ? "error" : "exit",
+      error: reason,
+      ...(meta?.hopId != null ? { hopId: meta.hopId } : {}),
+      ...(meta?.hopName ? { hopName: meta.hopName } : {}),
+    });
     ws.close(failed ? 1011 : 1000, reason.slice(0, 100));
   };
-  const connectTimer = setTimeout(() => finish("connect_timeout", true), 20000);
+  let connectTimer = setTimeout(() => finish("connect_timeout", true), 20000);
   const idleTimer = setInterval(() => {
     // Terminals are meant to stay open next to each other, so an idle one is
     // only reclaimed after two hours instead of half an hour.
@@ -118,22 +128,36 @@ export function terminalSocket(
     )
       return finish("session_limit", true);
     void (async () => {
-      const machine = sshMachine(db, msg.machineId);
+      const chainIds = sshChain(db, msg.machineId);
+      const hopMachines = chainIds.map((hopId) => sshMachine(db, hopId));
+      const machine = hopMachines[hopMachines.length - 1];
+      const relays = hopMachines.slice(0, -1);
+      // Scale connect timeout with hop count so 1-hop (35s) and 2-hop (50s)
+      // cross-region bastion tunnels don't fail prematurely at 20s.
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(
+        () => finish("connect_timeout", true),
+        20_000 + relays.length * 15_000,
+      );
+
       sessionId = randomUUID();
+      const viaChain = relays.map((r) => ({ id: r.id, name: r.name }));
       db.prepare(
-        "INSERT INTO ssh_sessions (id, machine_id, machine_name, operator, destination, started_at, status) VALUES (?, ?, ?, ?, ?, ?, 'connecting')",
+        "INSERT INTO ssh_sessions (id, machine_id, machine_name, operator, destination, via_chain, started_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'connecting')",
       ).run(
         sessionId,
         machine.id,
         machine.name,
         user.username,
         `${machine.username}@${displayAddress(machine.host, machine.port)}`,
+        JSON.stringify(viaChain),
         Date.now(),
       );
       sessions.set(sessionId, {
         ws,
         userId: user.id,
         machineId: machine.id,
+        viaIds: relays.map((r) => r.id),
         close: (reason) => finish(reason),
       });
       client = await connectMachine(db, machine.id, secret, ctrl.signal);
@@ -142,7 +166,11 @@ export function terminalSocket(
         return;
       }
       client.once("close", () => finish("ssh_closed"));
-      client.on("error", () => finish("ssh_error", true));
+      client.on("error", (err: any) => {
+        const level = String(err?.level ?? "");
+        const code = level === "client-timeout" ? "ssh_timeout" : "ssh_error";
+        finish(code, true);
+      });
       client.shell(
         { term: "xterm-256color", cols: msg.cols, rows: msg.rows },
         (err, channel) => {
@@ -172,7 +200,11 @@ export function terminalSocket(
           channel.once("error", () => finish("shell_error", true));
         },
       );
-    })().catch((error: unknown) =>
+    })().catch((error: unknown) => {
+      const meta =
+        error instanceof WorkspaceError
+          ? { hopId: error.hopId, hopName: error.hopName }
+          : undefined;
       finish(
         // Strip control characters so a hostile remote host cannot inject escape
         // sequences / line breaks into the operator's terminal status line.
@@ -182,7 +214,8 @@ export function terminalSocket(
           .trim()
           .slice(0, 300) || "ssh_connect_failed",
         true,
-      ),
-    );
+        meta,
+      );
+    });
   });
 }

@@ -53,7 +53,8 @@ const LABELS: Record<string, string> = {
 
 function languageLabel(lang: string): string {
   if (!lang) return "";
-  return LABELS[lang.toLowerCase()] ?? lang;
+  const key = lang.toLowerCase();
+  return Object.hasOwn(LABELS, key) ? LABELS[key] : lang;
 }
 
 function InlineRun({ nodes }: { nodes: Inline[] }) {

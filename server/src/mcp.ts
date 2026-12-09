@@ -14,7 +14,9 @@
  * `mcp__<serverId>__<toolName>` to avoid colliding with the built-in tools.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { decryptText, encryptText } from "./crypto.js";
@@ -26,8 +28,97 @@ const PROTOCOL_VERSION = "2024-11-05";
 const INIT_TIMEOUT_MS = 20_000;
 const LIST_TIMEOUT_MS = 20_000;
 const CALL_TIMEOUT_MS = 120_000;
+const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_SERVERS = 50;
 const SETTINGS_KEY = "mcp_servers_enc";
+
+/**
+ * Strip controller secrets (JWT_SECRET, AGENT_KEY_SECRET, CF_Token, Telegram
+ * tokens, etc.) from child process environments.
+ */
+function safeChildEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const allow = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+    "TZ", "TERM", "TMPDIR", "TEMP", "TMP", "NODE_ENV", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "XDG_DATA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "SystemRoot", "SYSTEMROOT", "ComSpec", "COMSPEC", "PATHEXT",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+  ];
+  const base: NodeJS.ProcessEnv = {};
+  for (const key of allow) {
+    if (process.env[key] !== undefined) base[key] = process.env[key];
+  }
+  return { ...base, ...extra };
+}
+
+function isLinkLocalOrMetadataIp(address: string): boolean {
+  const lower = address.toLowerCase();
+  const mapped = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
+  if (net.isIP(mapped) === 4) {
+    const parts = mapped.split(".").map(Number);
+    // 169.254.0.0/16 (cloud metadata + link-local) and 0.0.0.0/8
+    return (parts[0] === 169 && parts[1] === 254) || parts[0] === 0;
+  }
+  if (net.isIP(lower) === 6) {
+    return (
+      lower.startsWith("fe8") ||
+      lower.startsWith("fe9") ||
+      lower.startsWith("fea") ||
+      lower.startsWith("feb") ||
+      lower === "fd00:ec2::254" ||
+      lower === "::"
+    );
+  }
+  return false;
+}
+
+async function assertSafeMcpUrl(rawUrl: string): Promise<void> {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host.endsWith(".internal") && host.includes("metadata")
+  ) {
+    throw new WorkspaceError(400, "mcp_url_invalid");
+  }
+  if (net.isIP(host)) {
+    if (isLinkLocalOrMetadataIp(host)) throw new WorkspaceError(400, "mcp_url_invalid");
+    return;
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true });
+    if (resolved.some((r) => isLinkLocalOrMetadataIp(r.address))) {
+      throw new WorkspaceError(400, "mcp_url_invalid");
+    }
+  } catch (err) {
+    if (err instanceof WorkspaceError) throw err;
+  }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error("mcp_response_too_large");
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("mcp_response_too_large");
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 export const MCPServerSchema = z.object({
   id: z
@@ -40,10 +131,10 @@ export const MCPServerSchema = z.object({
   /** stdio transport: the executable to spawn. */
   command: z.string().trim().max(1024).default(""),
   args: z.array(z.string().max(4096)).max(64).default([]),
-  env: z.record(z.string().max(65536)).default({}),
+  env: z.record(z.string(), z.string().max(65536)).default({}),
   /** http transport: the endpoint URL. */
   url: z.string().trim().max(2048).default(""),
-  headers: z.record(z.string().max(8192)).default({}),
+  headers: z.record(z.string(), z.string().max(8192)).default({}),
 });
 export type MCPServer = z.infer<typeof MCPServerSchema>;
 export type MCPServerInput = MCPServer;
@@ -216,7 +307,7 @@ class McpConnection {
           .object({
             name: z.string(),
             description: z.string().optional(),
-            inputSchema: z.record(z.unknown()).optional(),
+            inputSchema: z.record(z.string(), z.unknown()).optional(),
           })
           .passthrough(),
       )
@@ -286,7 +377,7 @@ class StdioTransport implements Transport {
     const shell =
       process.platform === "win32" && !fs.existsSync(command);
     this.proc = spawn(command, args, {
-      env: { ...process.env, ...env },
+      env: safeChildEnv(env),
       stdio: ["pipe", "pipe", "pipe"],
       shell,
       windowsHide: true,
@@ -401,7 +492,7 @@ class HttpTransport implements Transport {
     if (!response.ok) throw new Error(`mcp_http_${response.status}`);
     const contentType = response.headers.get("content-type") ?? "";
     if (contentType.includes("text/event-stream")) {
-      const text = await response.text();
+      const text = await readBoundedText(response, MAX_HTTP_RESPONSE_BYTES);
       let fallback: JsonRpcMessage | null = null;
       for (const line of text.split(/\r?\n/)) {
         if (!line.startsWith("data:")) continue;
@@ -419,7 +510,8 @@ class HttpTransport implements Transport {
       if (fallback) return fallback;
       throw new Error("mcp_no_response");
     }
-    return (await response.json()) as JsonRpcMessage;
+    const raw = await readBoundedText(response, MAX_HTTP_RESPONSE_BYTES);
+    return JSON.parse(raw) as JsonRpcMessage;
   }
 
   async request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -428,8 +520,10 @@ class HttpTransport implements Transport {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
+      await assertSafeMcpUrl(this.url);
       const response = await fetch(this.url, {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
@@ -461,8 +555,10 @@ class HttpTransport implements Transport {
 
   async notify(method: string, params?: unknown): Promise<void> {
     try {
+      await assertSafeMcpUrl(this.url);
       const response = await fetch(this.url, {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
@@ -475,9 +571,9 @@ class HttpTransport implements Transport {
           method,
           ...(params === undefined ? {} : { params }),
         }),
+        signal: AbortSignal.timeout(10_000),
       });
-      // Drain the body so the socket can be reused instead of left hanging.
-      await response.arrayBuffer().catch(() => undefined);
+      await response.body?.cancel().catch(() => undefined);
     } catch {
       // Notifications are best-effort per the spec.
     }

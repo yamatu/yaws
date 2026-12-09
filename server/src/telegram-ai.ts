@@ -13,6 +13,14 @@ import type { AIConfig } from "./ai-profiles.js";
 import type { ModelDelta, ModelTurn } from "./ai.js";
 import { aiRuns } from "./ai-runs.js";
 import { runStreams } from "./ai-streams.js";
+import {
+  clipHeadTail,
+  compactChatMessages,
+  compactResponsesInput,
+  estimateTokens,
+  isContextOverflowError,
+  resolveModelLimits,
+} from "./ai-context.js";
 
 const Command = z.object({
   command: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/),
@@ -27,6 +35,7 @@ const RESERVED = new Set([
   "servers",
   "models",
   "new",
+  "compact",
   "stop",
   "status",
   "root",
@@ -103,7 +112,12 @@ export type TelegramAiDeps = {
   secret: string;
   token: () => string;
   ready?: () => boolean;
-  request: (user: JwtUser, path: string, body: unknown) => Promise<Response>;
+  request: (
+    user: JwtUser,
+    path: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ) => Promise<Response>;
   stream: (
     config: AIConfig,
     body: Record<string, unknown>,
@@ -119,6 +133,7 @@ const BUILTINS = [
   ["servers", "选择服务器"],
   ["models", "选择 AI 模型"],
   ["new", "新建对话"],
+  ["compact", "压缩历史上下文"],
   ["stop", "停止当前任务"],
   ["status", "当前会话"],
   ["root", "设置服务器工作目录"],
@@ -515,6 +530,47 @@ export class TelegramAi {
             {},
           );
         await this.send(id, "已请求停止当前任务。", this.menu(config));
+      } else if (command === "compact") {
+        if (this.active.has(id))
+          throw new Error("请先停止当前任务后再压缩上下文。");
+        if (session.machineId && session.conversationId) {
+          const response = await this.deps.request(
+            user,
+            `/conversations/${session.conversationId}/compact`,
+            {},
+          );
+          if (!response.ok) {
+            const err = (await response.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            throw new WorkspaceError(
+              response.status,
+              err.error ?? "compact_failed",
+            );
+          }
+          const data = (await response.json()) as {
+            compacted?: boolean;
+            turnsCompacted?: number;
+          };
+          await this.send(
+            id,
+            data.compacted
+              ? `已压缩较早的 ${data.turnsCompacted ?? 0} 轮对话摘要，上下文空间已释放。`
+              : "当前对话轮次较少，暂无需压缩。",
+            this.menu(config),
+          );
+        } else if (session.messages.length > 4) {
+          const dropped = session.messages.length - 4;
+          session.messages = session.messages.slice(-4);
+          this.save(id, session);
+          await this.send(
+            id,
+            `已压缩普通对话历史（清理了较早的 ${dropped} 条消息，保留最近 2 轮）。`,
+            this.menu(config),
+          );
+        } else {
+          await this.send(id, "当前对话历史较短，暂无需压缩。", this.menu(config));
+        }
       } else if (command === "status") {
         await this.send(
           id,
@@ -698,6 +754,7 @@ export class TelegramAi {
             conversationId: session.conversationId,
             autoRun: "read",
           },
+          controller.signal,
         );
         if (!response.ok) {
           const error = (await response.json()) as { error?: string };
@@ -772,34 +829,13 @@ export class TelegramAi {
           session.profileId,
         );
         if (!profile) throw new WorkspaceError(409, "ai_not_configured");
-        const messages = [
+        const limits = resolveModelLimits(profile);
+        const system =
+          "你是 yaws 的 AI 助手。使用用户的语言回答。当前是普通聊天模式，用户可从菜单选择服务器进行运维对话。";
+        const rawMessages: Array<{ role: "user" | "assistant"; content: string }> = [
           ...session.messages,
           { role: "user" as const, content: prompt },
         ];
-        const system =
-          "你是 yaws 的 AI 助手。使用用户的语言回答。当前是普通聊天模式，用户可从菜单选择服务器进行运维对话。";
-        const body =
-          profile.protocol === "responses"
-            ? {
-                model: profile.model,
-                instructions: system,
-                input: messages,
-                tools: [],
-                store: false,
-                ...(profile.reasoning
-                  ? { reasoning: { effort: profile.reasoning } }
-                  : {}),
-                ...(profile.speed ? { service_tier: profile.speed } : {}),
-              }
-            : {
-                model: profile.model,
-                messages: [{ role: "system", content: system }, ...messages],
-                tools: [],
-                ...(profile.reasoning
-                  ? { reasoning_effort: profile.reasoning }
-                  : {}),
-                ...(profile.speed ? { service_tier: profile.speed } : {}),
-              };
         const acquired = aiRuns.acquire(
           `telegram:${user.id}:${id}`,
           String(user.id),
@@ -807,32 +843,99 @@ export class TelegramAi {
         if (!acquired.ok) throw new WorkspaceError(429, "ai_busy");
         let turn: ModelTurn;
         try {
-          turn = await this.deps.stream(
-            profile,
-            body,
-            AbortSignal.any([
-              controller.signal,
-              AbortSignal.timeout(10 * 60_000),
-            ]),
-            () => {},
-          );
+          const runSignal = AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(10 * 60_000),
+          ]);
+          const ratios = [0.85, 0.62, 0.42];
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < ratios.length; attempt++) {
+            const ratio = ratios[attempt];
+            let body: Record<string, unknown>;
+            if (profile.protocol === "responses") {
+              const items: Array<Record<string, unknown>> = rawMessages.map((m) => ({
+                role: m.role,
+                content: m.content,
+              }));
+              compactResponsesInput(items, {
+                systemPrompt: system,
+                inputBudget: limits.inputBudget,
+                fixedOverheadTokens: 0,
+                targetRatio: ratio,
+              });
+              body = {
+                model: profile.model,
+                instructions: system,
+                input: items,
+                tools: [],
+                store: false,
+                ...(profile.reasoning
+                  ? { reasoning: { effort: profile.reasoning } }
+                  : {}),
+                ...(profile.speed ? { service_tier: profile.speed } : {}),
+              };
+            } else {
+              const chatMsgs: Array<Record<string, unknown>> = [
+                { role: "system", content: system },
+                ...rawMessages.map((m) => ({ role: m.role, content: m.content })),
+              ];
+              compactChatMessages(chatMsgs, {
+                inputBudget: limits.inputBudget,
+                fixedOverheadTokens: 0,
+                targetRatio: ratio,
+              });
+              body = {
+                model: profile.model,
+                messages: chatMsgs,
+                tools: [],
+                ...(profile.reasoning
+                  ? { reasoning_effort: profile.reasoning }
+                  : {}),
+                ...(profile.speed ? { service_tier: profile.speed } : {}),
+              };
+            }
+            try {
+              turn = await this.deps.stream(profile, body, runSignal, () => {});
+              lastErr = undefined;
+              break;
+            } catch (err) {
+              lastErr = err;
+              const overflow =
+                (err instanceof WorkspaceError &&
+                  (err.message === "ai_context_overflow" ||
+                    err.message === "ai_context_limit")) ||
+                isContextOverflowError(
+                  err instanceof WorkspaceError ? err.status : 0,
+                  err instanceof Error ? err.message : String(err),
+                );
+              if (!overflow || attempt >= ratios.length - 1) throw err;
+            }
+          }
+          if (lastErr) throw lastErr;
         } finally {
           acquired.slot.release();
         }
         if (controller.signal.aborted || !this.admitted(id, active)) return;
+        const maxStoredTokens = Math.min(24_000, Math.floor(limits.inputBudget * 0.5));
+        const storedReply = clipHeadTail(turn!.content, 16_000, 0.65);
         session.messages = [
-          ...messages,
-          { role: "assistant" as const, content: turn.content },
+          ...rawMessages.map((m) => ({
+            role: m.role,
+            content: clipHeadTail(m.content, 12_000, 0.65),
+          })),
+          { role: "assistant" as const, content: storedReply },
         ].slice(-20);
         while (
+          session.messages.length > 2 &&
           session.messages.reduce(
-            (size, message) => size + message.content.length,
+            (size, message) => size + estimateTokens(message.content),
             0,
-          ) > 80000
-        )
+          ) > maxStoredTokens
+        ) {
           session.messages.splice(0, 2);
+        }
         this.save(id, session, active.key);
-        await this.send(id, turn.content, this.menu(this.config()!));
+        await this.send(id, turn!.content, this.menu(this.config()!));
       }
     } catch (error) {
       if (!this.admitted(id, active)) return;

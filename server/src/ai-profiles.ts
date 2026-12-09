@@ -52,6 +52,10 @@ export const AIConfigSchema = z.object({
   claudeCode: z.boolean().default(false),
   /** Empty for custom API keys; official providers use pi's native transport. */
   officialProvider: z.string().max(40).default(""),
+  /** Optional explicit context window override (tokens) for custom/self-hosted models. */
+  contextWindow: z.number().int().min(4096).max(2_000_000).optional(),
+  /** Optional explicit max output token override. */
+  maxOutputTokens: z.number().int().min(256).max(128_000).optional(),
 });
 export type AIConfig = z.infer<typeof AIConfigSchema>;
 
