@@ -83,7 +83,7 @@ export function terminalSocket(
     });
     ws.close(failed ? 1011 : 1000, reason.slice(0, 100));
   };
-  let connectTimer = setTimeout(() => finish("connect_timeout", true), 20000);
+  let connectTimer = setTimeout(() => finish("connect_timeout", true), 25_000);
   const idleTimer = setInterval(() => {
     // Terminals are meant to stay open next to each other, so an idle one is
     // only reclaimed after two hours instead of half an hour.
@@ -132,12 +132,12 @@ export function terminalSocket(
       const hopMachines = chainIds.map((hopId) => sshMachine(db, hopId));
       const machine = hopMachines[hopMachines.length - 1];
       const relays = hopMachines.slice(0, -1);
-      // Scale connect timeout with hop count so 1-hop (35s) and 2-hop (50s)
-      // cross-region bastion tunnels don't fail prematurely at 20s.
+      // Scale connect timeout with hop count so 1-hop (45s) and 2-hop (65s)
+      // cross-region bastion tunnels don't fail prematurely on high latency.
       clearTimeout(connectTimer);
       connectTimer = setTimeout(
         () => finish("connect_timeout", true),
-        20_000 + relays.length * 15_000,
+        25_000 + relays.length * 20_000,
       );
 
       sessionId = randomUUID();

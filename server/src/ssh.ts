@@ -220,7 +220,7 @@ export function sshConfig(machine: SshMachine, secret: string): ConnectConfig {
     host: machine.host.trim(),
     port: machine.port,
     username: machine.username.trim(),
-    readyTimeout: 15000,
+    readyTimeout: 20000,
     keepaliveInterval: 10000,
     keepaliveCountMax: 3,
     hostVerifier: (key: Buffer) => fingerprint(key) === machine.fingerprint,
@@ -267,7 +267,7 @@ export function inspectHost(
       cleanup();
       client.destroy();
       reject(new WorkspaceError(504, "ssh_timeout"));
-    }, 16000);
+    }, 22000);
     const done = (error?: Error) => {
       if (settled) return;
       settled = true;
@@ -291,7 +291,7 @@ export function inspectHost(
         host: machine.host.trim(),
         port: machine.port,
         username: machine.username.trim(),
-        readyTimeout: 15000,
+        readyTimeout: 20000,
         ...(sock ? { sock } : {}),
         hostVerifier: (key: Buffer) => {
           observed = fingerprint(key);
@@ -353,7 +353,7 @@ function forwardTo(
       settled = true;
       cleanup();
       reject(new WorkspaceError(504, "ssh_timeout", meta));
-    }, 15000);
+    }, 20000);
     if (signal?.aborted) return abort();
     signal?.addEventListener("abort", abort, { once: true });
     client.once("close", onClose);

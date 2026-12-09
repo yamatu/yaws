@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Plus, Search, TerminalSquare, X } from "lucide-react";
 import { apiFetch, type Machine } from "./api";
@@ -87,21 +87,25 @@ export function SshPage() {
   // The browser tab names the server that is connected.
   useDocumentTitle(isBadId ? "SSH" : labelFor(machineId));
 
+  const activeMachineIdRef = useRef(machineId);
+  activeMachineIdRef.current = machineId;
+
   const reloadMachines = useCallback(() => {
     void apiFetch<{ machines: Machine[] }>("/api/machines")
       .then((r) => {
         setMachines(r.machines);
         const existing = new Set(r.machines.map((m) => m.id));
+        const activeId = activeMachineIdRef.current;
         // Prune deleted zombie tabs while preserving the active URL machineId.
         setIds((old) => {
-          const pruned = old.filter((v) => v === machineId || existing.has(v));
+          const pruned = old.filter((v) => v === activeId || existing.has(v));
           return pruned.length === old.length ? old : pruned;
         });
       })
       .catch(() => {
         // The workspace still works from the remembered session list.
       });
-  }, [machineId]);
+  }, []);
 
   useEffect(() => {
     reloadMachines();

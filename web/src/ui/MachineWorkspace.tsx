@@ -43,6 +43,12 @@ import { SplitHandle } from "./SplitHandle";
 import { SPLIT_DEFAULT, storedSplit } from "./splitter";
 import { workspaceError } from "./workspaceErrors";
 import { storedTab, tabKey, type WorkspaceTab } from "./workspaceMemory";
+import {
+  connectTimeoutMs,
+  decideSocketClose,
+  detachAndClose,
+  remainingConnectMs,
+} from "./sshSocket";
 const Files = lazy(() =>
   import("./FileWorkspace").then((m) => ({ default: m.FileWorkspace })),
 );
@@ -104,6 +110,14 @@ function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
+}
+
+function safeCols(cols: number): number {
+  return Number.isFinite(cols) ? Math.max(2, Math.min(500, Math.floor(cols))) : 80;
+}
+
+function safeRows(rows: number): number {
+  return Number.isFinite(rows) ? Math.max(2, Math.min(200, Math.floor(rows))) : 24;
 }
 
 /**
@@ -198,16 +212,33 @@ export function MachineWorkspace({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const abortSocketRef = useRef<(() => void) | null>(null);
 
   const docked = dockTerminal && trusted && tab !== "terminal";
   const hopCount = useMemo(
     () => (machines ? Math.max(0, viaChain(machines, machineId).length - 1) : machine?.viaMachineId ? 1 : 0),
     [machines, machineId, machine?.viaMachineId],
   );
+  const hopCountRef = useRef(hopCount);
+  hopCountRef.current = hopCount;
   const relayLabel = useMemo(
     () => (machines ? viaLabel(machines, machineId) : machine?.viaName ? `经由 ${machine.viaName}` : ""),
     [machines, machineId, machine?.viaName],
   );
+
+  const disconnectTerminal = useCallback(() => {
+    abortSocketRef.current?.();
+    abortSocketRef.current = null;
+    setStatus("closed");
+  }, []);
+
+  const reconnectTerminal = useCallback(() => {
+    abortSocketRef.current?.();
+    abortSocketRef.current = null;
+    setError(null);
+    setFailedHop(null);
+    setConnectNonce((n) => n + 1);
+  }, []);
 
   // Sync deep-link ?tab=files / ?tab=ai when navigating from BastionPage.
   useEffect(() => {
@@ -428,28 +459,31 @@ export function MachineWorkspace({
     setFailedHop(null);
     setStatus("connecting");
 
-    const url = new URL("/ws/ssh", window.location.origin);
-    const ws = new WebSocket(url.toString().replace(/^http/, "ws"), [
-      "yaws",
-      `bearer.${token}`,
-    ]);
-    wsRef.current = ws;
     let alive = true;
-    let wasConnected = false;
-    let outputBytes = 0;
-    const timeoutMs = 25_000 + hopCount * 15_000;
-    const timeout = window.setTimeout(() => {
-      if (alive) {
-        setError("连接超时");
-        ws.close();
-        setStatus("closed");
+    let tornDown = false;
+    let timeout: number | undefined;
+    let retryTimer: number | undefined;
+
+    const clearTimers = () => {
+      if (timeout !== undefined) {
+        window.clearTimeout(timeout);
+        timeout = undefined;
       }
-    }, timeoutMs);
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    };
 
     const sendResize = () => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       ws.send(
-        JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }),
+        JSON.stringify({
+          type: "resize",
+          cols: safeCols(term.cols),
+          rows: safeRows(term.rows),
+        }),
       );
     };
 
@@ -466,7 +500,8 @@ export function MachineWorkspace({
 
     const onTermResize = term.onResize(() => sendResize());
     const onTermData = term.onData((s) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       // Sticky Ctrl/Alt from the key bar also apply to the soft keyboard.
       const pending = modsRef.current;
       const data = modsActive(pending) ? applyMods(s, pending) : s;
@@ -478,82 +513,15 @@ export function MachineWorkspace({
       ws.send(JSON.stringify({ type: "input", dataB64: bytesToBase64(bytes) }));
     });
 
-    ws.onopen = () => {
-      fitSafely();
-      ws.send(
-        JSON.stringify({
-          type: "connect",
-          machineId,
-          cols: term.cols,
-          rows: term.rows,
-        }),
-      );
-    };
-
-    ws.onmessage = (e) => {
-      if (!alive) return;
-      try {
-        const msg = JSON.parse(String(e.data ?? "{}"));
-        if (msg.type === "ready") {
-          clearTimeout(timeout);
-          wasConnected = true;
-          setStatus("connected");
-          return;
-        }
-        if (msg.type === "output" && typeof msg.dataB64 === "string") {
-          const bytes = base64ToBytes(msg.dataB64);
-          outputBytes += bytes.length;
-          if (outputBytes > 1024 * 1024) {
-            setError("终端输出过快，连接已关闭");
-            ws.close();
-            return;
-          }
-          term.write(bytes, () => {
-            outputBytes -= bytes.length;
-          });
-          return;
-        }
-        if (msg.type === "exit") {
-          setStatus("closed");
-          if (wasConnected) {
-            term.writeln("\r\n\x1b[33m[连接已断开，可点击「重新连接」恢复会话]\x1b[0m");
-          }
-          return;
-        }
-        if (msg.type === "error") {
-          clearTimeout(timeout);
-          const code = String(msg.error ?? "ssh_error");
-          if (msg.hopId != null) {
-            setFailedHop({
-              hopId: Number(msg.hopId),
-              hopName: String(msg.hopName ?? `#${msg.hopId}`),
-              untrusted: code === "via_untrusted",
-            });
-          }
-          setError(workspaceError(new Error(code)));
-          setStatus("closed");
-          if (wasConnected) {
-            term.writeln(`\r\n\x1b[31m[终端断开：${workspaceError(new Error(code))}]\x1b[0m`);
-          }
-          return;
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    ws.onclose = () => {
-      if (wsRef.current === ws) setStatus("closed");
-    };
-    ws.onerror = () => {
-      setError(workspaceError(new Error("ws_error")));
-      if (wsRef.current === ws) setStatus("closed");
-    };
-
-    return () => {
+    const teardown = () => {
+      if (tornDown) return;
+      tornDown = true;
       alive = false;
-      clearTimeout(timeout);
-      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
+      clearTimers();
+      if (resizeRaf) {
+        window.cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+      }
       resizeObserver.disconnect();
       try {
         onTermResize.dispose();
@@ -561,14 +529,184 @@ export function MachineWorkspace({
       } catch {
         // ignore
       }
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
+      const current = wsRef.current;
       wsRef.current = null;
+      detachAndClose(current);
     };
-  }, [machineId, termReady, connectNonce, trusted, shouldConnect, hopCount]);
+
+    abortSocketRef.current = teardown;
+
+    const openSocket = (retryCount: number) => {
+      if (!alive) return;
+      clearTimers();
+      const url = new URL("/ws/ssh", window.location.origin);
+      const ws = new WebSocket(url.toString().replace(/^http/, "ws"), [
+        "yaws",
+        `bearer.${token}`,
+      ]);
+      wsRef.current = ws;
+
+      let wasConnected = false;
+      let serverErrorReceived = false;
+      let exitReceived = false;
+      let sawWsError = false;
+      let outputBytes = 0;
+      const startedAt = Date.now();
+
+      const armConnectTimeout = (delayMs: number) => {
+        if (timeout !== undefined) window.clearTimeout(timeout);
+        timeout = window.setTimeout(() => {
+          timeout = undefined;
+          if (!alive || wsRef.current !== ws || wasConnected) return;
+          const remaining = remainingConnectMs(
+            startedAt,
+            Date.now(),
+            hopCountRef.current,
+          );
+          if (remaining > 0) {
+            armConnectTimeout(remaining);
+            return;
+          }
+          alive = false;
+          wsRef.current = null;
+          detachAndClose(ws);
+          setError("连接超时");
+          setStatus("closed");
+        }, delayMs);
+      };
+      armConnectTimeout(connectTimeoutMs(hopCountRef.current));
+
+      ws.onopen = () => {
+        if (!alive || wsRef.current !== ws) return;
+        fitSafely();
+        ws.send(
+          JSON.stringify({
+            type: "connect",
+            machineId,
+            cols: safeCols(term.cols),
+            rows: safeRows(term.rows),
+          }),
+        );
+      };
+
+      ws.onmessage = (e) => {
+        if (!alive || wsRef.current !== ws) return;
+        try {
+          const msg = JSON.parse(String(e.data ?? "{}"));
+          if (msg.type === "ready") {
+            clearTimers();
+            wasConnected = true;
+            setError(null);
+            setFailedHop(null);
+            setStatus("connected");
+            return;
+          }
+          if (msg.type === "output" && typeof msg.dataB64 === "string") {
+            const bytes = base64ToBytes(msg.dataB64);
+            outputBytes += bytes.length;
+            if (outputBytes > 1024 * 1024) {
+              serverErrorReceived = true;
+              clearTimers();
+              wsRef.current = null;
+              detachAndClose(ws);
+              setError("终端输出过快，连接已关闭");
+              setStatus("closed");
+              return;
+            }
+            term.write(bytes, () => {
+              outputBytes -= bytes.length;
+            });
+            return;
+          }
+          if (msg.type === "exit") {
+            exitReceived = true;
+            clearTimers();
+            setStatus("closed");
+            if (wasConnected) {
+              term.writeln("\r\n\x1b[33m[连接已断开，可点击「重新连接」恢复会话]\x1b[0m");
+            }
+            return;
+          }
+          if (msg.type === "error") {
+            serverErrorReceived = true;
+            clearTimers();
+            const code = String(msg.error ?? "ssh_error");
+            if (msg.hopId != null) {
+              setFailedHop({
+                hopId: Number(msg.hopId),
+                hopName: String(msg.hopName ?? `#${msg.hopId}`),
+                untrusted: code === "via_untrusted",
+              });
+            }
+            setError(workspaceError(new Error(code)));
+            setStatus("closed");
+            if (wasConnected) {
+              term.writeln(`\r\n\x1b[31m[终端断开：${workspaceError(new Error(code))}]\x1b[0m`);
+            }
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onerror = () => {
+        if (!alive || wsRef.current !== ws) return;
+        // Record the transport error and let `onclose` decide whether to retry
+        // silently or surface `ws_error`, so a closing/superseded socket or a
+        // server-reported SSH error never flashes a bogus error banner.
+        sawWsError = true;
+      };
+
+      ws.onclose = (ev) => {
+        const active = alive && wsRef.current === ws;
+        if (active) {
+          clearTimers();
+          wsRef.current = null;
+        }
+        const decision = decideSocketClose({
+          active,
+          wasConnected,
+          serverErrorReceived,
+          exitReceived,
+          sawWsError,
+          code: ev.code,
+          retryCount,
+        });
+        if (decision.action === "ignore") return;
+        if (decision.action === "retry") {
+          setStatus("connecting");
+          retryTimer = window.setTimeout(() => {
+            retryTimer = undefined;
+            openSocket(retryCount + 1);
+          }, decision.delayMs);
+          return;
+        }
+        if (decision.action === "error") {
+          const msg = workspaceError(new Error(decision.code));
+          setError(msg);
+          setStatus("closed");
+          if (wasConnected) {
+            term.writeln(`\r\n\x1b[31m[终端断开：${msg}]\x1b[0m`);
+          }
+          return;
+        }
+        setStatus("closed");
+        if (wasConnected && !exitReceived && !serverErrorReceived) {
+          term.writeln("\r\n\x1b[33m[连接已断开，可点击「重新连接」恢复会话]\x1b[0m");
+        }
+      };
+    };
+
+    openSocket(0);
+
+    return () => {
+      if (abortSocketRef.current === teardown) {
+        abortSocketRef.current = null;
+      }
+      teardown();
+    };
+  }, [machineId, termReady, connectNonce, trusted, shouldConnect]);
 
   const tabs = useMemo(
     () =>
@@ -653,11 +791,7 @@ export function MachineWorkspace({
           title="重新连接"
           aria-label="重新连接"
           disabled={!trusted || status === "connecting"}
-          onClick={() => {
-            wsRef.current?.close();
-            setStatus("closed");
-            setConnectNonce((n) => n + 1);
-          }}
+          onClick={reconnectTerminal}
         >
           <RotateCw size={18} />
         </button>
@@ -666,10 +800,7 @@ export function MachineWorkspace({
           title="断开"
           aria-label="断开"
           disabled={status === "closed" || status === "idle"}
-          onClick={() => {
-            wsRef.current?.close();
-            setStatus("closed");
-          }}
+          onClick={disconnectTerminal}
         >
           <Unplug size={18} />
         </button>
@@ -814,12 +945,7 @@ export function MachineWorkspace({
             }
             send={(command) => {
               if (command.endsWith("\r")) {
-                wsRef.current?.send(
-                  JSON.stringify({
-                    type: "input",
-                    dataB64: bytesToBase64(new TextEncoder().encode(command)),
-                  }),
-                );
+                sendRaw(command);
               } else termRef.current?.paste(command);
               termRef.current?.focus();
             }}
@@ -832,10 +958,7 @@ export function MachineWorkspace({
                 <button
                   type="button"
                   className="yaws-btn-primary !px-2.5 !py-1 !text-xs"
-                  onClick={() => {
-                    wsRef.current?.close();
-                    setConnectNonce((n) => n + 1);
-                  }}
+                  onClick={reconnectTerminal}
                 >
                   重新连接
                 </button>
