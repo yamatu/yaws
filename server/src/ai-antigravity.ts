@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isContextOverflowError } from "./ai-context.js";
+import { WorkspaceError } from "./ssh.js";
 import { createServer, type Server } from "node:http";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import type {
