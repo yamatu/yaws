@@ -183,19 +183,78 @@ test("multi-host chat", async (t) => {
     assert.match(payload.results[0].output, /fixture command complete/);
   });
 
-  await t.test("run_on_hosts refuses anything that changes a server", async () => {
+  await t.test("run_on_hosts executes modifying commands across hosts when autoRun permits", async () => {
     const before = f.commands.length;
     const turn = await chat(f, {
       root: "/srv/app",
-      message: '[tool:run_on_hosts {"command":"systemctl restart nginx"}]',
+      message: '[tool:run_on_hosts {"command":"systemctl restart nginx","hosts":"all"}]',
       autoRun: "all",
       hosts: [2, 3],
     });
     const tool = toolsOf(turn).find((step) => step.name === "run_on_hosts");
-    assert.equal(tool.state, "error");
-    assert.match(tool.output, /只读/);
-    assert.equal(f.commands.length, before, "nothing ran on any host");
-    assert.equal(f.db.prepare("SELECT COUNT(*) as n FROM ai_proposals").get().n, 0);
+    assert.ok(tool);
+    assert.equal(tool.state, "ok");
+    assert.equal(tool.host, "3 台主机");
+    assert.equal(f.commands.length, before + 3, "ran on all three hosts");
+    const toolMessage = f.modelRequests
+      .at(-1)
+      .messages.find((message) => message.role === "tool");
+    const payload = JSON.parse(toolMessage.content);
+    assert.equal(payload.classification, "write");
+    assert.deepEqual(
+      payload.results.map((item) => item.machineId),
+      [1, 2, 3],
+    );
+  });
+
+  await t.test("run_on_hosts creates per-host approval cards when confirmation is required", async () => {
+    const before = f.commands.length;
+    const turn = await chat(f, {
+      root: "/srv/app",
+      message: '[tool:run_on_hosts {"command":"systemctl restart nginx","purpose":"批量重启"}]',
+      autoRun: "read",
+      hosts: [2, 3],
+    });
+    const tool = toolsOf(turn).find((step) => step.name === "run_on_hosts");
+    assert.equal(tool.state, "awaiting");
+    assert.equal(tool.host, "3 台主机");
+    assert.equal(f.commands.length, before, "nothing ran before approval");
+    const proposals = turn.events
+      .filter((event) => event.type === "proposal")
+      .map((event) => event.proposal);
+    assert.equal(proposals.length, 3, "one card per target host");
+    assert.deepEqual(
+      proposals.map((p) => p.host),
+      ["Fixture 1", "Fixture 2", "Fixture 3"],
+    );
+    // Applying each card executes on its own host.
+    for (const p of proposals) {
+      const applied = await request(
+        f,
+        `/api/ai/machines/1/proposals/${p.id}/apply`,
+        "POST",
+        { confirm: true },
+      );
+      assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    }
+    assert.equal(f.commands.length, before + 3);
+  });
+
+  await t.test("run_on_hosts still requires confirmation for dangerous commands under autoRun=all", async () => {
+    const before = f.commands.length;
+    const turn = await chat(f, {
+      root: "/srv/app",
+      message: '[tool:run_on_hosts {"command":"rm -rf /tmp/demo"}]',
+      autoRun: "all",
+      hosts: [2, 3],
+    });
+    const tool = toolsOf(turn).find((step) => step.name === "run_on_hosts");
+    assert.equal(tool.state, "awaiting");
+    assert.equal(f.commands.length, before, "dangerous command did not auto-run");
+    const proposals = turn.events
+      .filter((event) => event.type === "proposal")
+      .map((event) => event.proposal);
+    assert.equal(proposals.length, 3);
   });
 
   await t.test("an unknown host is refused, not guessed", async () => {
@@ -392,12 +451,33 @@ test("host helpers", async (t) => {
     assert.equal(hostLabel(hosts[0]), "web-1 (#1)");
   });
 
-  await t.test("resolveHost accepts an id, #id or name", () => {
+  await t.test("resolveHost accepts an id, #id, name, label or address", () => {
     assert.equal(resolveHost(hosts, 2).id, 2);
     assert.equal(resolveHost(hosts, "3").id, 3);
     assert.equal(resolveHost(hosts, "#3").id, 3);
     assert.equal(resolveHost(hosts, "WEB-2").id, 2);
     assert.equal(resolveHost(hosts, " web-1 ").id, 1);
+    assert.equal(resolveHost(hosts, "web-2 (#2)").id, 2);
+    assert.equal(resolveHost(hosts, "10.0.0.3:22").id, 3);
+    assert.equal(resolveHost(hosts, "10.0.0.3").id, 3);
+  });
+
+  await t.test("claudeCode restoreToolName routes multi-host Bash calls to run_on_hosts", async () => {
+    const { restoreToolName } = await import("../dist/ai-claude-code.js");
+    const offered = ["read_log", "run_command", "run_on_hosts", "server_stats"];
+    assert.equal(
+      restoreToolName("Bash", offered, { command: "uptime", hosts: [1, 2, 3] }),
+      "run_on_hosts",
+    );
+    assert.equal(
+      restoreToolName("Bash", offered, { command: "uptime", host: 2 }),
+      "run_command",
+    );
+    assert.equal(
+      restoreToolName("Bash", offered, { host: 2 }),
+      "server_stats",
+    );
+    assert.equal(restoreToolName("Bash", offered, {}), "server_stats");
   });
 
   await t.test("resolveHost refuses unknown and ambiguous names", () => {

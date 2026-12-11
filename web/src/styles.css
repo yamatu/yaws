@@ -344,8 +344,10 @@ body.resizing { user-select: none; cursor: nwse-resize; }
 .ai-chat-working[data-tone="warn"] { color: #fcd34d; }
 .ai-chat-working[data-tone="bad"] { color: #fda4af; }
 .ai-chat-pending { flex: 0 0 auto; background: #3b2f10; color: #fcd34d; font-size: 12px; }
-.ai-pending-toggle { display: flex; width: 100%; align-items: center; gap: 6px; padding: 7px 12px; text-align: left; color: inherit; cursor: pointer; }
+.ai-pending-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ai-pending-toggle { display: flex; flex: 1 1 240px; align-items: center; gap: 6px; padding: 7px 12px; text-align: left; color: inherit; cursor: pointer; }
 .ai-pending-toggle:hover { background: #4a3b14; }
+.ai-pending-batch { display: flex; align-items: center; gap: 6px; padding: 4px 10px 4px 0; margin-left: auto; }
 .ai-pending-hint { margin-left: auto; flex: 0 0 auto; color: #e3c46c; text-decoration: underline; text-underline-offset: 2px; }
 /* Capped so a long queue scrolls inside itself and the composer stays visible. */
 .ai-pending-list { display: grid; gap: 6px; max-height: min(40dvh, 360px); overflow: auto; margin: 0; padding: 6px 8px 8px; list-style: none; border-top: 1px solid #4a3b14; background: #1d1a12; }
@@ -370,6 +372,7 @@ body.resizing { user-select: none; cursor: nwse-resize; }
 .ai-host-menu { z-index: 60; width: 260px; max-height: min(320px, 60dvh); overflow: auto; display: grid; gap: 2px; padding: 8px; border: 1px solid #3d4249; border-radius: 8px; background: #1b1f24; box-shadow: 0 12px 28px rgba(0,0,0,.5); }
 .ai-host-menu[data-open-up="true"] { transform-origin: bottom left; }
 .ai-host-row { display: flex; align-items: center; gap: 7px; padding: 4px 5px; border-radius: 5px; font-size: 12px; color: #cfd6de; }
+.ai-host-actions { display: flex; gap: 6px; padding: 2px 5px 4px; border-bottom: 1px solid #2c3238; margin-bottom: 2px; }
 .ai-host-row:has(input) { cursor: pointer; }
 .ai-host-row:has(input):hover { background: #232a31; }
 .ai-host-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

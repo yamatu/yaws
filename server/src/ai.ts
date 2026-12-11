@@ -1543,15 +1543,17 @@ export function aiRouter(
             requestSignal(res),
           );
         } else {
-          const currentPath = await withFiles(
-            db,
-            target,
-            secret,
-            (files) => files.canonical(proposal.path),
-            requestSignal(res),
-          );
-          if (currentPath !== proposal.path)
-            throw new WorkspaceError(409, "file_path_changed");
+          if (proposal.path !== "/") {
+            const currentPath = await withFiles(
+              db,
+              target,
+              secret,
+              (files) => files.canonical(proposal.path),
+              requestSignal(res),
+            );
+            if (currentPath !== proposal.path)
+              throw new WorkspaceError(409, "file_path_changed");
+          }
           result = await runCommand(
             db,
             target,

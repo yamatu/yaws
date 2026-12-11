@@ -6,6 +6,7 @@ import {
   hostChoices,
   hostNames,
   hostSummary,
+  selectAllHosts,
   toggleHost,
 } from "../src/ui/aiHosts.ts";
 
@@ -57,5 +58,16 @@ test("host picker helpers", async (t) => {
     ]);
     assert.deepEqual(hostChoices(options, 9), options);
     assert.deepEqual(hostChoices([], 1), []);
+  });
+
+  await t.test("selectAllHosts excludes primary and respects MAX_EXTRA_HOSTS", () => {
+    assert.deepEqual(selectAllHosts(options, 1), [2, 3]);
+    const many = Array.from({ length: MAX_EXTRA_HOSTS + 5 }, (_, i) => ({
+      id: i + 1,
+      name: `host-${i + 1}`,
+    }));
+    const selected = selectAllHosts(many, 1);
+    assert.equal(selected.length, MAX_EXTRA_HOSTS);
+    assert.equal(selected.includes(1), false);
   });
 });

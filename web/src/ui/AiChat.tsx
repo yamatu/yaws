@@ -89,6 +89,7 @@ import {
   hostChoices,
   hostNames,
   hostSummary,
+  selectAllHosts,
   toggleHost,
   type HostOption,
 } from "./aiHosts";
@@ -733,6 +734,7 @@ export function AiChat({
   const [hostOptions, setHostOptions] = useState<HostOption[]>([]);
   const [hostOpen, setHostOpen] = useState(false);
   const [pendingOpen, setPendingOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [focusedProposal, setFocusedProposal] = useState("");
   // The picker is drawn in a portal anchored to this button; an in-flow menu is
   // clipped by the dock's overflow.
@@ -1931,6 +1933,89 @@ export function AiChat({
     [entries],
   );
   const pending = pendingList.length;
+
+  const decideAll = useCallback(
+    async (action: "apply" | "reject") => {
+      if (batchBusy || !pendingList.length) return;
+      const items = pendingList.map((item) => item.proposal);
+      const hostLabels = [...new Set(items.map((p) => p.host).filter(Boolean))];
+      const hostLine = hostLabels.length
+        ? `\n涉及主机：${hostLabels.join("、")}`
+        : "";
+      const confirmText =
+        action === "apply"
+          ? `确认批量执行全部 ${items.length} 条待确认操作？${hostLine}`
+          : `确认批量忽略全部 ${items.length} 条待确认操作？${hostLine}`;
+      if (autoRun !== "full" && !window.confirm(confirmText)) return;
+      setBatchBusy(true);
+      setError("");
+      setNotice("");
+      let okCount = 0;
+      let failCount = 0;
+      let firstError = "";
+      let cursorIdx = 0;
+      const concurrency = Math.min(5, items.length);
+      const workers = Array.from({ length: concurrency }, async () => {
+        for (;;) {
+          const i = cursorIdx++;
+          if (i >= items.length) return;
+          const proposal = items[i];
+          try {
+            if (action === "reject") {
+              await apiFetch(
+                `/api/ai/machines/${machineId}/proposals/${proposal.id}/reject`,
+                { method: "POST", body: JSON.stringify({ confirm: true }) },
+              );
+              updateProposal({ ...proposal, status: "rejected" });
+            } else {
+              const data = await apiFetch<{
+                result: {
+                  output?: string;
+                  code?: number | null;
+                  backup?: string | null;
+                  revision?: string;
+                };
+              }>(
+                `/api/ai/machines/${machineId}/proposals/${proposal.id}/apply`,
+                { method: "POST", body: JSON.stringify({ confirm: true }) },
+              );
+              updateProposal({
+                ...proposal,
+                status: "applied",
+                result: data.result ?? null,
+              });
+            }
+            okCount += 1;
+          } catch (e) {
+            failCount += 1;
+            const msg = workspaceError(e);
+            if (!firstError) firstError = msg;
+            if (action === "apply" && proposal.kind === "command") {
+              updateProposal({
+                ...proposal,
+                status: "failed",
+                result: { output: msg, code: null },
+              });
+            }
+          }
+        }
+      });
+      await Promise.all(workers);
+      setBatchBusy(false);
+      if (failCount) {
+        setError(
+          `${action === "apply" ? "批量执行" : "批量忽略"}完成：${okCount} 成功，${failCount} 失败（${firstError}）`,
+        );
+      } else {
+        setNotice(
+          action === "apply"
+            ? `已批量执行全部 ${okCount} 条操作`
+            : `已批量忽略全部 ${okCount} 条操作`,
+        );
+      }
+    },
+    [autoRun, batchBusy, machineId, pendingList, updateProposal],
+  );
   const running = busy || following;
   const hasContent = input.trim().length > 0 || attachments.length > 0;
   const flush = flushDecision({ running, queued: queue.length, pending, halted });
@@ -2651,17 +2736,40 @@ export function AiChat({
       {notice && <div className="workspace-notice">{notice}</div>}
       {pending > 0 ? (
         <div className="ai-chat-pending">
-          <button
-            type="button"
-            className="ai-pending-toggle"
-            aria-expanded={pendingOpen}
-            onClick={() => setPendingOpen((open) => !open)}
-          >
-            {pendingOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <AlertTriangle size={13} />
-            <span>有 {pending} 条操作等待你确认，确认后助手才能继续。</span>
-            <span className="ai-pending-hint">{pendingOpen ? "收起" : "点击查看待确认列表"}</span>
-          </button>
+          <div className="ai-pending-bar">
+            <button
+              type="button"
+              className="ai-pending-toggle"
+              aria-expanded={pendingOpen}
+              onClick={() => setPendingOpen((open) => !open)}
+            >
+              {pendingOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <AlertTriangle size={13} />
+              <span>有 {pending} 条操作等待你确认，确认后助手才能继续。</span>
+              <span className="ai-pending-hint">{pendingOpen ? "收起" : "点击查看待确认列表"}</span>
+            </button>
+            {pending > 1 ? (
+              <span className="ai-pending-batch">
+                <button
+                  type="button"
+                  className="yaws-btn tool-text"
+                  disabled={batchBusy}
+                  onClick={() => void decideAll("reject")}
+                >
+                  全部忽略
+                </button>
+                <button
+                  type="button"
+                  className="yaws-btn-primary tool-text"
+                  disabled={batchBusy}
+                  onClick={() => void decideAll("apply")}
+                >
+                  <Play size={13} />
+                  {batchBusy ? "执行中…" : `全部执行 (${pending})`}
+                </button>
+              </span>
+            ) : null}
+          </div>
           {pendingOpen ? (
             <ol className="ai-pending-list" aria-label="待确认操作">
               {pendingList.map(({ proposal, stat }, index) => (
@@ -2866,6 +2974,25 @@ export function AiChat({
                   </span>
                   <span className="ai-tag">主</span>
                 </div>
+                {choices.length > 1 ? (
+                  <div className="ai-host-actions">
+                    <button
+                      type="button"
+                      className="yaws-btn tool-text"
+                      onClick={() => setHosts(selectAllHosts(hostOptions, machineId))}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="yaws-btn tool-text"
+                      disabled={hosts.length === 0}
+                      onClick={() => setHosts([])}
+                    >
+                      清空
+                    </button>
+                  </div>
+                ) : null}
                 {choices.length === 0 ? (
                   <p className="ai-host-note">
                     只有这一台主机。在「机器」里添加其它服务器后，可以在这里一起选中。
@@ -2887,7 +3014,7 @@ export function AiChat({
                   ))
                 )}
                 <p className="ai-host-note">
-                  勾选的主机会随本轮问题一起提交。只读检查可以一次跑多台；修改类操作仍然一台一张确认卡片。
+                  勾选的主机会随本轮问题一起提交。支持批量在多台主机执行命令：自动执行模式下直接并发执行，确认模式下按主机生成卡片并支持一键全部执行。
                 </p>
               </FloatingPanel>
             ) : null}

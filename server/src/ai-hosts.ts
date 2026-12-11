@@ -23,7 +23,7 @@ export const MAX_CHAT_HOSTS = 15;
  * at once would exhaust the server's connection limits (and the remote
  * sshd's MaxStartups) exactly when the operator is investigating a problem.
  */
-export const HOST_FANOUT = 4;
+export const HOST_FANOUT = 6;
 /** Output kept per host in a fan-out result, before the answer is assembled. */
 export const HOST_OUTPUT_LIMIT = 4_000;
 
@@ -147,6 +147,22 @@ export function resolveHost(hosts: ChatHost[], ref: unknown): ChatHost {
   // Two servers may share a display name; guessing would run the command on
   // the wrong one, so the model is told to use the id instead.
   if (matches.length > 1) throw new WorkspaceError(409, "host_ambiguous");
+  // Models often copy the full prompt label `name (#id)` or `host:port` / IP.
+  const labelMatch = hosts.find((host) => hostLabel(host).trim().toLowerCase() === text);
+  if (labelMatch) return labelMatch;
+  const trailingId = text.match(/\(#(\d+)\)$/);
+  if (trailingId) {
+    const id = Number(trailingId[1]);
+    const byId = hosts.find((host) => host.id === id);
+    if (byId) return byId;
+  }
+  const addrMatches = hosts.filter((host) => {
+    const addr = host.address.trim().toLowerCase();
+    const hostOnly = addr.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+    return addr === text || hostOnly === text;
+  });
+  if (addrMatches.length === 1) return addrMatches[0];
+  if (addrMatches.length > 1) throw new WorkspaceError(409, "host_ambiguous");
   throw new WorkspaceError(400, "host_not_found");
 }
 

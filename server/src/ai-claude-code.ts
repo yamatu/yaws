@@ -227,6 +227,21 @@ export function restoreToolName(
   const offered = candidates.filter((candidate) => declared.includes(candidate));
   if (offered.length === 1) return offered[0];
   if (offered.length > 1) {
+    // Disambiguate multi-host fan-out first before single-host command tools,
+    // otherwise `Bash` calls carrying `hosts` get misrouted to `read_log`.
+    if (
+      offered.includes("run_on_hosts") &&
+      typeof args.command === "string" &&
+      "hosts" in args
+    ) {
+      return "run_on_hosts";
+    }
+    if (
+      offered.includes("run_command") &&
+      typeof args.command === "string"
+    ) {
+      return "run_command";
+    }
     const key = (candidate: string) => {
       switch (candidate) {
         case "read_file":
@@ -239,8 +254,11 @@ export function restoreToolName(
         case "run_command":
           return typeof args.command === "string";
         case "list_hosts":
-        case "server_stats":
           return Object.keys(args).length === 0;
+        case "server_stats": {
+          const keys = Object.keys(args);
+          return keys.length === 0 || (keys.length === 1 && keys[0] === "host");
+        }
         default:
           return false;
       }

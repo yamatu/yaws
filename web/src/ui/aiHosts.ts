@@ -57,3 +57,17 @@ export function hostChoices(
 ): HostOption[] {
   return options.filter((option) => option.id !== primaryId);
 }
+
+/** Selects up to `MAX_EXTRA_HOSTS` extra hosts (excluding primary). */
+export function selectAllHosts(
+  options: HostOption[],
+  primaryId: number,
+): number[] {
+  const out: number[] = [];
+  for (const option of options) {
+    if (option.id === primaryId || out.includes(option.id)) continue;
+    out.push(option.id);
+    if (out.length >= MAX_EXTRA_HOSTS) break;
+  }
+  return out;
+}
