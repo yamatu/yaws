@@ -23,7 +23,7 @@ import {
 import { route, audit, requestSignal } from "./workspace.js";
 import { chatRouter } from "./ai-chat.js";
 import { aiRuns } from "./ai-runs.js";
-import { OfficialModels, checkOfficialConfig } from "./ai-official.js";
+import { OfficialModels } from "./ai-official.js";
 import { streamAnthropic } from "./ai-anthropic.js";
 import { ExtensionManager } from "./extensions.js";
 import { dataDir, extensionsDir, loadEnv } from "./env.js";
@@ -926,12 +926,18 @@ export function aiRouter(
     if (!profile) throw new WorkspaceError(409, "ai_not_configured");
     const bad = endpointError(profile.baseUrl);
     if (bad) throw new WorkspaceError(400, bad);
-    checkOfficialConfig(profile);
+    official.checkConfig(profile);
     const { id, name, ...config } = profile;
+    if (config.officialProvider === "openai-codex") {
+      const model = official.models.getModel(config.officialProvider, config.model);
+      config.contextWindow ??= model?.contextWindow;
+      config.maxOutputTokens ??= model?.maxTokens;
+    }
     return { id, name, config };
   };
-  router.get("/official/providers", route(async (_req, res) => {
-    res.json({ providers: await official.catalog() });
+  router.get("/official/providers", route(async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ providers: await official.catalog(req.query.refresh === "1") });
   }));
   router.post("/official/login", (req, res) => {
     const { provider } = z.object({ provider: z.string().max(40) }).parse(req.body);
@@ -968,8 +974,10 @@ export function aiRouter(
       const bad = endpointError(profile.baseUrl);
       if (bad) throw new WorkspaceError(400, bad);
     }
-    const next = mergeProfileKeys(body.profiles, readProfiles(db, secret));
-    for (const profile of next) checkOfficialConfig(profile);
+    const previous = readProfiles(db, secret);
+    const next = mergeProfileKeys(body.profiles, previous);
+    for (const profile of next)
+      official.checkConfig(profile, previous.find((p) => p.id === profile.id));
     writeProfiles(db, secret, next, body.activeId, body.machineId);
     res.json(publicProfiles(next, activeProfileId(db, body.machineId)));
   });
@@ -1147,7 +1155,8 @@ export function aiRouter(
             : p,
         )
       : [{ id: "default", name: "默认配置", ...body }];
-    for (const profile of next) checkOfficialConfig(profile);
+    for (const profile of next)
+      official.checkConfig(profile, list.find((p) => p.id === profile.id));
     writeProfiles(db, secret, next, current?.id ?? "default");
     res.json({ ok: true, profileId: current?.id ?? "default" });
   });

@@ -399,15 +399,100 @@ test("provider-neutral history keeps assistant calls paired with tool results", 
   assert.equal(context.tools[0].name, "run_command");
 });
 
+test("Codex discovers account models, refreshes and streams saved IDs across restarts", async (t) => {
+  let service, upstream, request;
+  const calls = [];
+  const provider = fakeProvider();
+  const wrapped = { ...provider, streamSimple(model, ...args) {
+    calls.push(model.id);
+    return provider.streamSimple(model, ...args);
+  } };
+  const f = await harness(0, (db, secret) =>
+    (service = new OfficialModels(db, secret, [wrapped])));
+  const nativeFetch = globalThis.fetch;
+  let count = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (String(url).startsWith(f.url)) return nativeFetch(url, options);
+    count++;
+    request = { url: new URL(url), ...options };
+    if (!upstream) throw new Error("offline: local-secret");
+    return Response.json({ models: upstream });
+  });
+  const login = (accountId) => service.credentials.modify("openai-codex", async () => ({
+    type: "oauth", access: "local-secret", refresh: "local-secret-refresh",
+    expires: Date.now() + 3600_000, accountId,
+  }));
+  const list = async (suffix = "") => {
+    const response = await fetch(`${f.url}/api/ai/official/providers${suffix}`, { headers: auth(f.token) });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.doesNotMatch(body, /local-secret|private-account|example.invalid/);
+    return JSON.parse(body).providers.find((p) => p.id === "openai-codex");
+  };
+  try {
+    await login("private-account");
+    upstream = [
+      { slug: "gpt-6.2-sol", visibility: "list", priority: 5 },
+      { slug: "gpt-hidden", visibility: "hide" },
+      { slug: "bad/id", visibility: "list" },
+      { slug: "gpt-future", display_name: "New model", visibility: "list", priority: 1,
+        baseUrl: "https://example.invalid", headers: { secret: "local-secret" },
+        input_modalities: ["text"], context_window: 300000 },
+      { slug: "gpt-future", visibility: "list" },
+    ];
+    const result = await list();
+    assert.equal(result.source, "account");
+    assert.deepEqual(result.models.map((m) => m.id), ["gpt-future", "gpt-6.2-sol"]);
+    assert.equal(result.models[0].name, "New model");
+    assert.equal(request.url.origin + request.url.pathname, catalog.baseUrl + "/codex/models");
+    assert.ok(request.url.searchParams.has("client_version"));
+    assert.equal(request.headers.authorization, "Bearer local-secret");
+    assert.equal(request.headers["chatgpt-account-id"], "private-account");
+    assert.equal(request.redirect, "error");
+    const model = service.models.getModel("openai-codex", "gpt-future");
+    assert.equal(model.baseUrl, catalog.baseUrl);
+    assert.equal(model.headers, undefined);
+    assert.equal(model.contextWindow, 300000);
+    assert.deepEqual(model.input, ["text"]);
+    await list();
+    assert.equal(count, 1);
+    const profile = { id: "new", name: "New", officialProvider: "openai-codex",
+      baseUrl: catalog.baseUrl, model: "gpt-future", protocol: "chat", apiKey: "" };
+    const save = (model) => fetch(`${f.url}/api/ai/profiles`, {
+      method: "PUT", headers: auth(f.token),
+      body: JSON.stringify({ activeId: "new", profiles: [{ ...profile, model }] }),
+    });
+    assert.equal((await save("gpt-hidden")).status, 400);
+    assert.equal((await save(profile.model)).status, 200);
+    const run = (instance) => instance.stream(profile, {
+      messages: [{ role: "user", content: "hello" }], tools: [],
+    }, new AbortController().signal, () => {});
+    await run(service);
+    await run(new OfficialModels(f.db, f.secret, [wrapped]));
+    assert.deepEqual(calls, ["gpt-future", "gpt-future"]);
+    upstream = undefined;
+    const cached = await list("?refresh=1");
+    assert.equal(count, 2);
+    assert.equal(cached.source, "cached");
+    assert.deepEqual(cached.models, result.models);
+    await service.logout("openai-codex");
+    await login("private-account-2");
+    const fallback = await list();
+    assert.equal(fallback.source, "bundled");
+    assert.ok(!fallback.models.some((m) => m.id === "gpt-future"));
+    assert.ok(fallback.models.some((m) => m.id === "gpt-6.3-astra"));
+  } finally { await f.close(); }
+});
+
 test("the model panel exposes the current pi-ai official models", () => {
-  // The login panel reads this catalog, so a stale pi-ai silently drops the
-  // newest models from the UI. GPT-6.1 arrived in pi-ai 0.99; keep it visible.
   const codex = officialCatalog().find((item) => item.id === "openai-codex");
   assert.ok(codex, "openai-codex must stay in the catalog");
   assert.ok(
     codex.models.some((model) => model.id === "gpt-6.1-sol"),
     "gpt-6.1-sol must be offerable",
   );
+  for (const id of ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])
+    assert.ok(codex.models.some((model) => model.id === id), id);
   // Saved configurations name older models too, so they must not disappear.
   assert.ok(codex.models.some((model) => model.id === "gpt-6-sol"));
   for (const provider of officialCatalog()) {

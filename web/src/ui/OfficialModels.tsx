@@ -7,6 +7,7 @@ export type OfficialProvider = {
   name: string;
   baseUrl: string;
   connected: boolean;
+  source?: "account" | "cached" | "bundled";
   models: Array<{ id: string; name: string }>;
 };
 type LoginEvent =
@@ -35,17 +36,24 @@ export function OfficialModels({ onAdd }: {
   const [login, setLogin] = useState<LoginState | null>(null);
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const selected = providers.find((provider) => provider.id === providerId);
 
-  async function refresh() {
-    const data = await apiFetch<{ providers: OfficialProvider[] }>(
-      "/api/ai/official/providers",
-    );
-    setProviders(data.providers);
+  const chosenId = selected?.models.some((model) => model.id === modelId)
+    ? modelId : selected?.models[0]?.id ?? "";
+
+  async function refresh(force = false) {
+    setRefreshing(true);
+    setError("");
+    try {
+      const data = await apiFetch<{ providers: OfficialProvider[] }>(
+        "/api/ai/official/providers" + (force ? "?refresh=1" : ""),
+      );
+      setProviders(data.providers);
+    } catch (e) { setError(workspaceError(e)); }
+    finally { setRefreshing(false); }
   }
-  useEffect(() => {
-    void refresh().catch((e) => setError(workspaceError(e)));
-  }, []);
+  useEffect(() => { void refresh(); }, []);
   useEffect(() => {
     if (!loginId) return;
     let alive = true;
@@ -60,7 +68,7 @@ export function OfficialModels({ onAdd }: {
         if (data.status !== "running") {
           setLoginId("");
           try { sessionStorage.removeItem(LOGIN_KEY); } catch { /* private mode */ }
-          if (data.status === "done") void refresh();
+          if (data.status === "done") { setModelId(""); void refresh(); }
           if (data.status === "failed") {
             const detail = data.event?.type === "info" ? `：${data.event.message}` : "";
             setError(`官方登录失败${detail}`);
@@ -115,6 +123,7 @@ export function OfficialModels({ onAdd }: {
       await apiFetch(`/api/ai/official/providers/${selected.id}`, {
         method: "DELETE",
       });
+      setModelId("");
       await refresh();
     } catch (e) { setError(workspaceError(e)); }
   }
@@ -142,10 +151,13 @@ export function OfficialModels({ onAdd }: {
         </select>
       </label>
       <div className="ai-settings-actions">
-        <button type="button" className="yaws-btn tool-text" disabled={!selected || !!loginId}
+        <button type="button" className="yaws-btn tool-text" disabled={!selected || !!loginId || refreshing}
           onClick={() => void start()}>{selected?.connected ? "重新登录" : "登录官方账号"}</button>
         {selected?.connected && !loginId ? <button type="button" className="yaws-btn tool-text"
-          onClick={() => void logout()}>退出登录</button> : null}
+          disabled={refreshing} onClick={() => void logout()}>退出登录</button> : null}
+        {selected?.connected && selected.id === "openai-codex" && !loginId &&
+          <button type="button" className="yaws-btn tool-text" disabled={refreshing}
+            onClick={() => void refresh(true)}>{refreshing ? "刷新中…" : "刷新模型"}</button>}
         {loginId ? <button type="button" className="yaws-btn tool-text"
           onClick={() => void cancel()}>取消授权</button> : null}
       </div>
@@ -170,16 +182,21 @@ export function OfficialModels({ onAdd }: {
       </div>}
       {error && <p role="alert" className="ai-profile-warn">{error}</p>}
       {selected?.connected && !loginId && <>
+        {selected.source && <p role="status">
+          {selected.source === "account" ? `当前 Codex 账号返回了 ${selected.models.length} 个模型`
+            : selected.source === "cached" ? "暂时无法更新，正在显示该账号上次获取的模型。"
+            : "暂时无法获取账号模型，正在显示内置列表。可用权限以账号为准。"}
+        </p>}
         <label>官方模型
-          <select className="yaws-select w-full" value={modelId || selected.models[0]?.id || ""}
+          <select className="yaws-select w-full" value={chosenId} disabled={refreshing}
             onChange={(e) => setModelId(e.target.value)}>
             {selected.models.map((model) => <option key={model.id} value={model.id}>
-              {model.name || model.id}（{model.id}）
+              {model.name && model.name !== model.id ? `${model.name}（${model.id}）` : model.id}
             </option>)}
           </select>
         </label>
-        <button type="button" className="yaws-btn tool-text" disabled={!selected.models.length}
-          onClick={() => onAdd(selected, modelId || selected.models[0].id)}>
+        <button type="button" className="yaws-btn tool-text" disabled={!chosenId || refreshing}
+          onClick={() => onAdd(selected, chosenId)}>
           添加到模型配置（然后保存）
         </button>
       </>}

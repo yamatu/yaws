@@ -32,7 +32,8 @@ import { encryptText, decryptText } from "./crypto.js";
 import type { Db } from "./db.js";
 import { WorkspaceError } from "./ssh.js";
 import { isContextOverflowError } from "./ai-context.js";
-import type { AIConfig } from "./ai-profiles.js";
+import { CodexCatalog } from "./ai-codex.js";
+import { readProfiles, type AIConfig } from "./ai-profiles.js";
 import type { ModelDelta, ModelTurn } from "./ai.js";
 
 /** These are the built-in pi providers we have tested with the yaws tool loop. */
@@ -44,9 +45,25 @@ export function officialProvider(id: string): id is OfficialProvider {
   return OFFICIAL_PROVIDERS.some((value) => value === id);
 }
 
+// pi-ai 1.x retired these IDs. Keep the original budget-based limits for
+// existing Sonnet 4.5 profiles and compatible Messages endpoints.
+function compatibleAnthropicProvider(): Provider {
+  const provider = anthropicProvider();
+  const models = [...provider.getModels()];
+  for (const id of ["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"]) {
+    if (!models.some((model) => model.id === id)) models.push({
+      id, name: "Claude Sonnet 4.5", api: "anthropic-messages", provider: provider.id,
+      baseUrl: provider.baseUrl!, input: ["text", "image"], reasoning: true,
+      contextWindow: 1_000_000, maxTokens: 64_000, compat: { supportsStrictTools: true },
+      cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+    });
+  }
+  return { ...provider, getModels: () => models };
+}
+
 /** Official endpoints/models are never supplied by the browser. */
 const providers = new Map<string, Provider>(
-  [openaiCodexProvider(), anthropicProvider(), githubCopilotProvider(),
+  [openaiCodexProvider(), compatibleAnthropicProvider(), githubCopilotProvider(),
     openrouterProvider(), createAntigravityProvider()].map((provider) => [provider.id, provider]),
 );
 export function officialCatalog() {
@@ -64,21 +81,6 @@ export function officialCatalog() {
 }
 export function officialModel(id: string, model: string): Model<Api> | undefined {
   return providers.get(id)?.getModels().find((entry) => entry.id === model);
-}
-export function checkOfficialConfig(config: AIConfig) {
-  const id = config.officialProvider;
-  if (!id) return;
-  if (!officialProvider(id) || !(id === "antigravity" ? antigravityModel(config.model) : officialModel(id, config.model)))
-    throw new WorkspaceError(400, "official_model_invalid");
-  const baseOk = id === "antigravity"
-    ? (config.baseUrl === ANTIGRAVITY_API_BASE || config.baseUrl === ANTIGRAVITY_LEGACY_API_BASE)
-    : config.baseUrl === providers.get(id)!.baseUrl;
-  if (
-    !baseOk ||
-    config.apiKey || config.allowPrivate || config.protocol !== "chat" ||
-    (!!config.reasoning && !["minimal", "low", "medium", "high", "xhigh", "max"]
-      .includes(config.reasoning))
-  ) throw new WorkspaceError(400, "official_model_invalid");
 }
 
 /**
@@ -179,6 +181,7 @@ type Login = {
 export class OfficialModels {
   readonly credentials: OfficialCredentials;
   readonly models;
+  private readonly codex: CodexCatalog;
   private logins = new Map<string, Login>();
   constructor(db: Db, secret: string, overrides: readonly Provider[] = []) {
     this.credentials = new OfficialCredentials(db, secret);
@@ -189,11 +192,47 @@ export class OfficialModels {
         throw new WorkspaceError(400, "official_model_invalid");
       this.models.setProvider(provider);
     }
+    this.codex = new CodexCatalog(this.models.getProvider("openai-codex")!, () =>
+      readProfiles(db, secret).filter((profile) => profile.officialProvider === "openai-codex")
+        .map((profile) => profile.model));
+    this.models.setProvider(this.codex.provider);
   }
-  async catalog() {
+  checkConfig(config: AIConfig, previous?: AIConfig) {
+    const id = config.officialProvider;
+    if (!id) return;
+    // A catalog upgrade may retire another provider's model. Allow an
+    // unchanged saved selection to coexist with a new profile, but always
+    // require a known model on load, on stream and for any new selection.
+    const unchanged = previous?.officialProvider === id && previous.model === config.model;
+    const known = id === "antigravity" ? antigravityModel(config.model)
+      : this.models.getModel(id, config.model);
+    if (!officialProvider(id) || (!known && !unchanged))
+      throw new WorkspaceError(400, "official_model_invalid");
+    const baseOk = id === "antigravity"
+      ? (config.baseUrl === ANTIGRAVITY_API_BASE || config.baseUrl === ANTIGRAVITY_LEGACY_API_BASE)
+      : config.baseUrl === providers.get(id)!.baseUrl;
+    if (
+      !baseOk ||
+      config.apiKey || config.allowPrivate || config.protocol !== "chat" ||
+      (!!config.reasoning && !["minimal", "low", "medium", "high", "xhigh", "max"]
+        .includes(config.reasoning))
+    ) throw new WorkspaceError(400, "official_model_invalid");
+  }
+  async catalog(refreshCodex = false) {
     const catalog = officialCatalog();
     return Promise.all(catalog.map(async (item) => {
       const credential = await this.credentials.read(item.id);
+      if (item.id === "openai-codex" && credential?.type === "oauth") {
+        const account = credential.accountId;
+        const result = typeof account === "string" && account
+          ? await this.codex.list(account, refreshCodex, async (signal) =>
+              (await this.models.getAuth(item.id, { signal }))?.auth.apiKey)
+          : undefined;
+        return {
+          ...item, connected: true, source: result?.source ?? "bundled",
+          models: result?.models.map(({ id, name }) => ({ id, name })) ?? item.models,
+        };
+      }
       let discoveredModels = item.models;
       if (item.id === "antigravity" && credential?.type === "oauth") {
         try {
@@ -267,6 +306,7 @@ export class OfficialModels {
         return this.prompt(login, prompt);
       },
     }).then(() => {
+      if (id === "openai-codex") this.codex.clear();
       if (login.status === "running") { login.status = "done"; login.event = null; }
     }).catch((error: unknown) => {
       if (login.status === "running") {
@@ -342,12 +382,13 @@ export class OfficialModels {
       if (login.provider === id && login.status === "running")
         throw new WorkspaceError(409, "official_login_busy");
     await this.models.logout(id);
+    if (id === "openai-codex") this.codex.clear();
   }
   async stream(
     config: AIConfig, body: Record<string, unknown>, signal: AbortSignal,
     onDelta: (delta: ModelDelta) => void,
   ): Promise<ModelTurn> {
-    checkOfficialConfig(config);
+    this.checkConfig(config);
     const model = config.officialProvider === "antigravity"
       ? antigravityModel(config.model)
       : this.models.getModel(config.officialProvider, config.model);
@@ -423,7 +464,7 @@ export class OfficialModels {
           const detail = event.error?.errorMessage ?? "";
           if (isContextOverflowError(400, detail))
             throw new WorkspaceError(413, "ai_context_overflow");
-          if (config.officialProvider === "antigravity") {
+          if (config.officialProvider === "antigravity" || config.officialProvider === "openai-codex") {
             if (/\b401\b/.test(detail))
               throw new WorkspaceError(401, "official_auth_expired");
             if (/\b403\b/.test(detail))

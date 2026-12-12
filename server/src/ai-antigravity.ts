@@ -19,7 +19,7 @@ import type {
 import {
   convertMessages,
   convertTools,
-  mapStopReasonString,
+  mapStopReason,
   retainThoughtSignature,
 } from "@earendil-works/pi-ai/api/google-shared";
 import { oauthErrorHtml, oauthSuccessHtml } from "@earendil-works/pi-ai/utils/oauth-page";
@@ -997,7 +997,7 @@ function createStreamAntigravity(fetchImpl: typeof fetch) {
                     };
                   }>;
                 };
-                finishReason?: string;
+                finishReason?: Parameters<typeof mapStopReason>[0];
               }>;
               usageMetadata?: {
                 promptTokenCount?: number;
@@ -1091,7 +1091,7 @@ function createStreamAntigravity(fetchImpl: typeof fetch) {
             }
           }
           if (candidate?.finishReason) {
-            output.stopReason = mapStopReasonString(candidate.finishReason);
+            output.stopReason = mapStopReason(candidate.finishReason);
             if (output.content.some((block) => block.type === "toolCall")) {
               output.stopReason = "toolUse";
             }
